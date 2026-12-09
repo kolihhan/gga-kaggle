@@ -1,0 +1,71 @@
+name: Read-only GGA Gemma V4 quality evidence
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-gemma-v4-quality.yml]
+permissions: {}
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Read exact V1 logs and print fixed aggregate markers only
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          root="$(mktemp -d "$RUNNER_TEMP/gga-v4-quality.XXXXXXXX")"
+          trap 'rm -rf "$root"' EXIT
+          umask 077
+          export KAGGLE_CONFIG_DIR="$root/config"
+          mkdir "$KAGGLE_CONFIG_DIR"
+          test -n "$KAGGLE_API_TOKEN"
+          python -m pip install --quiet kaggle==2.2.5
+          python - <<'PY'
+          import re, subprocess
+          target = "kolihhan/gga-gemma4-31b-v4-private-baseline-48322952775/1"
+          def read(*args):
+              p = subprocess.run(["kaggle", "kernels", *args, target], text=True, capture_output=True, timeout=40)
+              if p.returncode:
+                  return None
+              return p.stdout
+          status = read("status")
+          if status is None or not re.search(r' has status "(?:KernelWorkerStatus\.)?(?:COMPLETE|COMPLETED)"', status):
+              raise SystemExit("exact_v1_complete_not_verified")
+          print("exact_v1_complete=true")
+          raw = read("logs")
+          if raw is None:
+              raise SystemExit("exact_v1_log_unavailable")
+          lines = [re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", x) for x in raw.splitlines()]
+          lines = [re.sub(r"^\s*\d+(?:\.\d+)?s\s+(?:\d+\s+)?", "", x).strip() for x in lines]
+          signals = {
+            "weight_loading": r"(?i)^(?:Loading (?:checkpoint shards|weights)|(?:.*\b)?Loading [Cc]heckpoint(?: shards)?:\s*)[^\n]*",
+            "weight_loading_complete": r"(?i)(?:^Loading (?:checkpoint shards|weights):\s*100%|^.*\b(?:model and processor loaded|model loaded successfully|finished loading model|model load complete)\b)",
+            "accelerator_identity": r"(?i)\b(?:NVIDIA\s+)?RTX\s+PRO\s+6000\b",
+            "sample_name_present": r"(?i)\basteroid_capitalist\b",
+            "sample_command": r"(?i)(?:run_game(?:\.py)?|run_agent(?:\.py)?|play\.py|--game|playing game).{0,160}asteroid_capitalist|asteroid_capitalist.{0,100}(?:\bstarted\b|\blaunching\b)",
+            "game_play_started": r"(?i)(?:^Game (?:started|running)\b|\bStarting game(?:play)?\b|\bGame loop started\b|\bGame server (?:started|ready)\b)",
+            "generation_observed": r"(?i)(?:\b(?:generated|decoded)\s+[1-9]\d*\s+(?:output\s+)?tokens\b|\b[1-9]\d*(?:\.\d+)?\s*(?:output |generated )?tokens/(?:s|sec)\b|\binference time[:=]\s*[0-9.]+\s*(?:s|ms)\b)",
+            "action_trace": r"""(?i)(?:\b(?:executing|sent|received|decoded|selected|applied|taking)\s+(?:tool\s+)?action\b|^(?:\[[0-9:., -]+\]\s*)?(?:INFO[: ]+)?(?:action|tool call|tool use)\s*[:=]\s*['"{\[]?.{0,70}\b(?:press_key|click|move|sequence|skip)\b)""",
+            "normal_play_exit": r"(?i)\b(?:game (?:ended|finished|completed|over)|gameplay finished|episode ended|episode completed|practice (?:run|game) complete)\b",
+            "placeholder": r"(?i)\b(?:submission\.parquet|placeholder)\b",
+          }
+          print("log_nonblank_lines="+str(sum(bool(x) for x in lines)))
+          for k,p in signals.items():
+              n = sum(bool(re.search(p,x)) for x in lines)
+              print("signal_"+k+"_matching_lines="+str(n))
+          candidates = []
+          for line in lines:
+              m = re.search(r"(?i)(?:^|[:|]\s*)(?:(final|raw|normalized|game|practice)\s+score)\s*[:=]\s*(-?\d+(?:\.\d+)?)\s*$",line)
+              if m and len(m.group(2))<=18:
+                  candidates.append((m.group(1).lower(), m.group(2)))
+          print("numeric_game_score_candidates="+str(len(candidates)))
+          if len(set(candidates))==1:
+              k,v=candidates[0]
+              print("one_unverified_log_score_kind="+k+" value="+v)
+          files = read("files")
+          print("output_index_read="+str(files is not None).lower())
+          if files is not None:
+              for name in ("submission.parquet","metrics.json","results.json","score.json","game_results.parquet","actions.jsonl"):
+                  print("output_known_file_"+name+"="+str(bool(re.search(r"(?m)(?:^|[/,\s])"+re.escape(name)+r"(?:$|[,\s])", files))).lower())
+          PY
