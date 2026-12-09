@@ -1,0 +1,77 @@
+name: GGA measured practice real-Game CPU compatibility
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-measured-cpu-compat.yml]
+permissions: {contents: read}
+jobs:
+  compatible:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install public practice dependencies
+        run: |
+          python -m pip install --quiet kaggle==2.2.5 playwright==1.60.0 pillow
+          python -m playwright install --with-deps chromium
+      - name: Read the official bundle into temporary private storage
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga-measured-compat"
+          mkdir -m 700 "$root" "$root/config" "$root/unpacked"
+          export KAGGLE_CONFIG_DIR="$root/config"
+          kaggle competitions download -c generalist-gaming-agent -p "$root" >"$root/download.log" 2>&1
+          python -m zipfile -e "$root/generalist-gaming-agent.zip" "$root/unpacked" >"$root/extract.log" 2>&1
+      - name: Run the measured loop with real official Game and a dummy CPU model
+        env:
+          GGA_HEADLESS: '1'
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga-measured-compat"
+          game_file="$(find "$root/unpacked" -path '*/gga/game.py' -print -quit)"
+          test -n "$game_file"
+          export PYTHONPATH="$(dirname "$(dirname "$game_file")"):$GITHUB_WORKSPACE/baselines/measured_practice"
+          cat > "$root/execute.py" <<'PY'
+          # H: Game acknowledgements from the measured helper are obtainable on the real,
+          # organizer public practice runtime, independent of any GPU inference.
+          # Control is skip; positive arm uses dummy.generate and a mouse action on a new episode.
+          # Stop after two 6s public episodes; pass only on real terminal and exact ack counts.
+          import json, os, sys
+          from pathlib import Path
+          from gga.game import Game
+          from gga.protocol import Action
+          from practice import run_practice
+          scratch = Path(sys.argv[1])
+          class Dummy:
+              def generate(self): return None
+          model = Dummy()
+          class Scripted:
+              def step(self, obs, tools):
+                  model.generate()
+                  info = obs.info
+                  return Action("move", {"x": int(info["width"]) // 2, "y": int(info["height"]) // 2})
+          def launch(s):
+              assert s == "asteroid_capitalist"
+              return Game(s, video_dir=str(scratch))
+          for arm in ("noop", "active"):
+              try:
+                  r = run_practice(arm, launch, Scripted, Action, model, seconds=6, cadence=1.25)
+              except Exception as e:
+                  print("compat_stage=" + arm + " exception_type=" + type(e).__name__, flush=True)
+                  raise SystemExit(2)
+              allow=("sample","arm","configured_seconds","observations","inferences","accepted_skip","accepted_non_skip","refused","terminal_race","terminal","wall_seconds")
+              print("GGA_CPU_GAME " + json.dumps({k:r[k] for k in allow}), flush=True)
+              if not (r["terminal"] and r["observations"] and (r["inferences"] and r["accepted_non_skip"] if arm == "active" else r["inferences"] == 0 and r["accepted_skip"])):
+                  raise SystemExit(3)
+          PY
+          mkdir -m 700 "$root/video"
+          status=0
+          timeout 110s python "$root/execute.py" "$root/video" >"$root/probe.log" 2>&1 || status=$?
+          grep -E '^(GGA_CPU_GAME |compat_stage=(noop|active) exception_type=[A-Za-z_]+$)' "$root/probe.log" || true
+          echo "measured_cpu_compat_exit=$status"
+          exit "$status"
+      - name: Clean up transient game assets
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/gga-measured-compat"
