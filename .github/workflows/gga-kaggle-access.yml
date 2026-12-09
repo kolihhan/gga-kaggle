@@ -51,10 +51,11 @@ jobs:
           def name(n):
               return getattr(n,"attr",getattr(n,"id",""))
           calls={name(n.func) for n in ast.walk(fn) if isinstance(n,ast.Call)}
-          allow={"DataFrame","LazyFrame","write_parquet","to_parquet","Path","mkdir","print"}
+          allow={"DataFrame","LazyFrame","write_parquet","to_parquet","Path","mkdir","print","makedirs","exists","is_dir","is_file","resolve","str","getcwd","abspath","dirname","join","getenv","get","is_absolute","len","list","range","Int64","Series","with_suffix","with_name"}
           if len(fn.body)>20 or calls-allow:
               print("local_gateway_execution=not_started_unproven_scope")
               print("gateway_allowed_calls="+",".join(sorted(calls&allow)))
+              print("gateway_unrecognized_calls="+",".join(sorted(k for k in calls-allow if re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]{0,63}",k))))
               raise SystemExit(3)
           if not calls&{"write_parquet","to_parquet"}:
               raise SystemExit("Local gateway has no recognized parquet writer")
@@ -70,6 +71,7 @@ jobs:
           PY
           then
             echo "local_gateway_execution=failed"
+            python -c 'import pathlib,re,sys; l=pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines(); print("failure_type="+next((m.group(1) for x in reversed(l) if (m:=re.fullmatch(r"([A-Za-z]+(?:Error|Exception))(?::.*)?",x))), "unknown"))' "$root/gateway.log"
             exit 1
           fi
           python - <<'PY'
