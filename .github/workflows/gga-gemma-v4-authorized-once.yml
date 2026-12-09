@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   launch:
-    if: github.run_number == 1 && github.run_attempt == 1 && github.actor == 'kolihhan'
+    if: github.run_number == 2 && github.run_attempt == 1 && github.actor == 'kolihhan'
     runs-on: ubuntu-24.04
     timeout-minutes: 9
     steps:
@@ -55,20 +55,37 @@ jobs:
           then
             exit 1
           fi
-          target=kolihhan/gga-gemma4-31b-v4-private-baseline
-          if kaggle kernels status "$target" >"$root/status-before.log" 2>&1; then
-            echo "fixed_notebook_already_exists_or_status_success no_push"
+          slug="gga-gemma4-31b-v4-private-baseline-${GITHUB_RUN_ID}"
+          target="kolihhan/$slug"
+          if ! kaggle kernels list --mine --search "$slug" --csv >"$root/dedup.csv" 2>"$root/dedup.err"; then
+            echo "run_specific_inventory_query_failed no_push"
             exit 1
           fi
-          if ! grep -Eq '(^|[^0-9])404([^0-9]|$)|NOT_FOUND|[Nn]ot [Ff]ound' "$root/status-before.log"; then
-            echo "fixed_notebook_absence_unknown no_push"
-            exit 1
-          fi
+          python - "$root/dedup.csv" "$target" <<'PY'
+          import csv, pathlib, sys
+          raw=pathlib.Path(sys.argv[1]).read_text().strip()
+          if raw == "Not found":
+              print("run_specific_private_target_absent=true")
+          else:
+              data=csv.DictReader(raw.splitlines())
+              if "ref" not in (data.fieldnames or ()) or any(r.get("ref","").lower()==sys.argv[2] for r in data):
+                  raise SystemExit("run_specific_private_target_exists_or_inventory_unknown no_push")
+              print("run_specific_private_target_absent=true")
+          PY
           if ! kaggle kernels pull martynaplomecka/gga-starter-gemma-4-31b-on-transformers/4 -p "$root/pulled" -m >"$root/pull.log" 2>&1; then
             echo "pinned_source_pull=failed no_push"
             exit 1
           fi
           python -B baselines/prepare_gemma4_starter.py --source "$root/pulled" --target "$root/launch" --owner kolihhan --game asteroid_capitalist
+          python - "$root/launch/kernel-metadata.json" "$target" <<'PY'
+          import json, pathlib, sys
+          p=pathlib.Path(sys.argv[1])
+          d=json.loads(p.read_text())
+          assert d["is_private"]=="true" and d["enable_internet"]=="false"
+          d["id"]=sys.argv[2]
+          d["title"]="GGA Gemma4 31B V4 Private Baseline "+sys.argv[2].rsplit("-",1)[1]
+          p.write_text(json.dumps(d)+"\n")
+          PY
           export KAGGLE_MAX_RETRIES=0
           rc=0
           timeout 130s kaggle kernels push -p "$root/launch" --accelerator NvidiaRtxPro6000 --timeout 1800 >"$root/push.log" 2>&1 || rc=$?
