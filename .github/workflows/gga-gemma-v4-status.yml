@@ -1,0 +1,69 @@
+name: Read-only GGA Gemma V4 Kaggle status
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-gemma-v4-status.yml]
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    steps:
+      - name: Observe exact private V1 and emit sanitized status only
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          root="$(mktemp -d "$RUNNER_TEMP/gga-v4-status.XXXXXXXX")"
+          trap 'rm -rf "$root"' EXIT
+          umask 077
+          export KAGGLE_CONFIG_DIR="$root/config"
+          mkdir "$KAGGLE_CONFIG_DIR"
+          test -n "$KAGGLE_API_TOKEN"
+          python -m pip install --quiet kaggle==2.2.5
+          python - "$root" <<'PY'
+          import pathlib, re, subprocess, sys, time
+          from datetime import datetime, timezone
+
+          root=pathlib.Path(sys.argv[1])
+          target="kolihhan/gga-gemma4-31b-v4-private-baseline-48322952775/1"
+          statuses={"QUEUED","PENDING","RUNNING","COMPLETE","COMPLETED","ERROR","FAILED","CANCELLED","CANCELED","ABORTED"}
+          terminal={"COMPLETE","COMPLETED","ERROR","FAILED","CANCELLED","CANCELED","ABORTED"}
+          deadline=time.monotonic()+12*60
+          prev=None
+          count=0
+          while True:
+              try:
+                  p=subprocess.run(["kaggle","kernels","status",target],text=True,capture_output=True,timeout=20,check=False)
+                  line=next((s for s in p.stdout.splitlines() if s.startswith(target+" has status ")), "")
+                  match=re.fullmatch(re.escape(target)+r' has status "(?:KernelWorkerStatus\.)?([A-Za-z_]+)"',line)
+                  status=match.group(1).upper() if p.returncode==0 and match else "UNKNOWN"
+                  if status not in statuses: status="UNKNOWN"
+              except subprocess.TimeoutExpired:
+                  status="UNKNOWN"
+              count+=1
+              if status!=prev:
+                  print(f"sample=asteroid_capitalist version=1 status={status} checked_utc={datetime.now(timezone.utc).isoformat()}",flush=True)
+              if status in terminal:
+                  try:
+                      log=subprocess.run(["kaggle","kernels","logs",target],text=True,capture_output=True,timeout=25,check=False)
+                      if log.returncode==0:
+                          s=log.stdout
+                          print("sanitized_kernel_log_read=true")
+                          for k,pat in {"cuda_oom":r"(?i)(CUDA out of memory|OutOfMemoryError)",
+                                        "missing_dependency":r"(?i)ModuleNotFoundError",
+                                        "execution_timeout":r"(?i)(timed out|time limit exceeded)",
+                                        "model_weight_error":r"(?i)(safetensor.*(?:error|invalid)|no file named model)",
+                                        "placeholder_mentioned":r"(?i)submission\.parquet"}.items():
+                              print(f"kernel_log_{k}={str(bool(re.search(pat,s))).lower()}")
+                      else: print("sanitized_kernel_log_read=false")
+                  except subprocess.TimeoutExpired:
+                      print("sanitized_kernel_log_read=false")
+                  print(f"terminal_status={status} polls={count}")
+                  break
+              if time.monotonic()>=deadline:
+                  print(f"poll_window_ended latest_status={status} polls={count} terminal=false")
+                  break
+              prev=status
+              time.sleep(min(30,max(0,deadline-time.monotonic())))
+          PY
