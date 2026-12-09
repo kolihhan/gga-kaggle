@@ -114,7 +114,7 @@ jobs:
           python - "$root" <<'PY'
           import collections, pathlib, re, subprocess, sys
           root = pathlib.Path(sys.argv[1])
-          pattern = re.compile(r"(?i)\\b(score|distance|points)\\b[\\s:=]*([0-9]{1,7})\\b")
+          pattern = re.compile(r"(?i)\b(score|distance|points)\b[\s:=]*([0-9]{1,7})\b")
           for mode in ("noop", "active"):
               images = sorted((root / ("hud-" + mode)).glob("*.jpg"))
               found = collections.defaultdict(list)
