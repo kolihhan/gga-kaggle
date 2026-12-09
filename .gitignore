@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.venv/
+data/
+artifacts/
+runs/
+*.zip
+*.parquet
+*.safetensors
+*.pt
+.env
+kaggle.json
