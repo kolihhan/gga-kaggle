@@ -104,4 +104,18 @@ jobs:
                           if calls: print(f"public_cell={i} depth={depth} calls={','.join(calls)}")
                   scope(tree.body)
                   print(f"public_cell={i} code_lines={len(lines)} game_assignment={bool(re.search(r'(?m)^GAME\s*=',txt))} commented_play_example={any(re.search(r'(?i)^\s*#.*(?:Game\(|\.play\(|\.step\(|play_game\()',x) for x in lines)}")
+                  if i in (1,3,5,7):
+                      for node in ast.walk(tree):
+                          if isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef)):
+                              print(f"public_api cell={i} signature={node.name}({ast.unparse(node.args)})")
+                          if isinstance(node,ast.If):
+                              cond=ast.unparse(node.test)
+                              if re.search(r"KAGGLE|COMPETITION|DONE|EOS",cond,re.I):
+                                  print(f"public_guard cell={i} test={cond}")
+                          if isinstance(node,ast.Call):
+                              name=nm(node)
+                              if name in {"Game","step","generate","start","serve","run","from_pretrained","end","stop","finish","close","get_score","to_parquet","write_parquet","apply_action","execute"}:
+                                  expr=ast.unparse(node)
+                                  if len(expr)<270 and "\n" not in expr:
+                                      print(f"public_call cell={i} expr={expr}")
           PY
