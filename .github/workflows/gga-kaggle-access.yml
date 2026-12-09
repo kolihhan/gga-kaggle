@@ -1,4 +1,4 @@
-name: GGA E5 official runner score capture
+name: GGA scoring contract preflight
 on:
   push:
     branches: [research/gga-kaggle-access-20261209]
@@ -16,8 +16,7 @@ jobs:
     steps:
       - name: Install runner dependencies
         run: |
-          python -m pip install --quiet kaggle==2.2.5 playwright==1.60.0 pillow
-          python -m playwright install --with-deps chromium
+          python -m pip install --quiet kaggle==2.2.5
       - name: Download official files without publishing them
         env:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
@@ -36,146 +35,77 @@ jobs:
             echo 'Official bundle extraction failed.'
             exit 1
           fi
-      - name: Run fixed active control and no-op against the same sample
-        env:
-          GGA_HEADLESS: '1'
+      - name: Locate scoring semantics without starting games
         run: |
           set -euo pipefail
-          root="$RUNNER_TEMP/gga-private"
-          game_py="$(find "$root/unpacked" -path '*/gga/game.py' -print -quit)"
-          test -n "$game_py"
-          python - "$game_py" <<'PY'
-          import ast
-          import pathlib
-          import sys
-
-          p = pathlib.Path(sys.argv[1])
-          tree = ast.parse(p.read_text())
-          counter = 0
-
-          class Observe(ast.NodeTransformer):
-              def visit_AsyncFunctionDef(self, node):
-                  if node.name != "get_score":
-                      return self.generic_visit(node)
-                  return self.instrument(node)
-
-              def visit_FunctionDef(self, node):
-                  if node.name != "get_score":
-                      return self.generic_visit(node)
-                  return self.instrument(node)
-
-              def instrument(self, node):
-                  def wrap(n):
-                      return n if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) else returns.visit(n)
-                  class Returns(ast.NodeTransformer):
-                      def visit_Return(self, ret):
-                          global counter
-                          counter += 1
-                          val = ret.value if ret.value is not None else ast.Constant(None)
-                          ret.value = ast.Call(ast.Name("_gga_e5_observe_score", ast.Load()), [val], [])
-                          return ret
-                      def visit_FunctionDef(self, n):
-                          return n
-                      visit_AsyncFunctionDef = visit_FunctionDef
-                      visit_ClassDef = visit_FunctionDef
-                  returns = Returns()
-                  node.body = [wrap(n) for n in node.body]
-                  return node
-
-          probe = ast.parse("""
-          def _gga_e5_observe_score(value):
-              try:
-                  import os, json, math, sys
-                  v = value
-                  if type(v) is dict:
-                      v = next((v[k] for k in ("score", "value", "raw_score") if k in v and type(v[k]) in (int, float)), None)
-                  if type(v) in (int, float) and math.isfinite(v):
-                      with open(os.environ["GGA_E5_SCORE_FILE"], "a", encoding="ascii") as f:
-                          json.dump([sys._getframe(2).f_code.co_name, v], f)
-                          f.write("\\n")
-              except Exception:
-                  pass
-              return value
-          """).body[0]
-          tree = Observe().visit(tree)
-          if not counter:
-              raise SystemExit("No score return sites found")
-          index = 0
-          if tree.body and isinstance(tree.body[0], ast.Expr) and isinstance(tree.body[0].value, ast.Constant) and isinstance(tree.body[0].value.value, str):
-              index = 1
-          while index < len(tree.body) and isinstance(tree.body[index], ast.ImportFrom) and tree.body[index].module == "__future__":
-              index += 1
-          tree.body.insert(index, probe)
-          ast.fix_missing_locations(tree)
-          text = ast.unparse(tree) + "\n"
-          compile(text, str(p), "exec")
-          p.write_text(text)
-          print(f"instrumented_score_returns={counter}")
+          python - "$RUNNER_TEMP/gga-private/unpacked" <<'PY'
+          import ast, json, pathlib, re, sys
+          root = pathlib.Path(sys.argv[1])
+          game = next(root.glob("**/gga/game.py"), None)
+          if not game:
+              raise SystemExit("Official runner not found")
+          project = game.parent.parent
+          def fn(n):
+              return isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+          def call_name(n):
+              return getattr(n, "attr", getattr(n, "id", ""))
+          def is_score(k):
+              return bool(re.search(r"score|result|metric|reward|predict|gateway|parquet|serv", k))
+          def call_names(n):
+              return sorted({call_name(c.func) for c in ast.walk(n) if isinstance(c, ast.Call) and call_name(c.func)})
+          def key_names(n):
+              return sorted({c.value for c in ast.walk(n) if isinstance(c, ast.Constant) and type(c.value) is str and re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,48}", c.value) and is_score(c.value)})
+          t = ast.parse(game.read_text())
+          for n in (n for n in ast.walk(t) if fn(n)):
+              names = call_names(n)
+              if n.name == "get_score":
+                  returns = [r.value for r in ast.walk(n) if isinstance(r, ast.Return)]
+                  print("runner_score_return_shapes=" + json.dumps([("None" if x is None or isinstance(x, ast.Constant) and x.value is None else (call_name(x.func) if isinstance(x,ast.Call) else type(x).__name__)) for x in returns]))
+                  print("runner_score_api_calls=" + ",".join(names))
+                  print("runner_score_related_keys=" + ",".join(key_names(n)))
+                  print("runner_score_conditional_names=" + ",".join(sorted({(call_name(c) if isinstance(c,(ast.Name,ast.Attribute)) else "") for node in ast.walk(n) if isinstance(node,ast.If) for c in ast.walk(node.test)} - {""})))
+              elif "get_score" in names:
+                  print("runner_score_caller=" + n.name + ";report_or_output_calls=" + ",".join(k for k in names if is_score(k) or k in ("print","write","dump","get")))
+                  print("runner_score_caller_keys=" + ",".join(key_names(n)))
+          manifests = [project/"games.json", game.parent/"games.json"]
+          for m in [m for m in manifests if m.is_file()][:1]:
+              d=json.loads(m.read_text())
+              def find_known(obj):
+                  if type(obj) is dict:
+                      if type(obj.get("off_line")) is dict:
+                          return obj["off_line"]
+                      if any(obj.get(k) == "off_line" for k in ("id","game","name","slug","game_id")):
+                          return obj
+                      for v in obj.values():
+                          hit=find_known(v)
+                          if hit is not None:
+                              return hit
+                  if type(obj) is list:
+                      for v in obj:
+                          hit=find_known(v)
+                          if hit is not None:
+                              return hit
+                  return None
+              config=find_known(d)
+              print("public_off_line_config_found=" + str(config is not None))
+              if config:
+                  for k in ("score", "scoring", "score_js", "score_script", "score_path", "score_key", "get_score", "score_function", "floor", "human", "normalization"):
+                      if k in config:
+                          print("public_off_line_field=" + k + ";type=" + type(config[k]).__name__ + ";empty=" + str(not bool(config[k])))
+          for dirname in ("kaggle_evaluation","submission"):
+              d=project/dirname
+              pp=list(d.rglob("*.py")) if d.is_dir() else []
+              print(f"{dirname}_python_files={len(pp)}")
+              for f in pp[:25]:
+                  try:
+                      t=ast.parse(f.read_text())
+                  except (SyntaxError, UnicodeError):
+                      continue
+                  names=sorted({n.name for n in ast.walk(t) if isinstance(n,(ast.ClassDef,ast.FunctionDef,ast.AsyncFunctionDef)) and is_score(n.name)})
+                  calls=sorted(k for k in call_names(t) if is_score(k))
+                  if names or calls:
+                      print("official_package=" + dirname + ";interfaces=" + ",".join(names[:30]) + ";related_calls=" + ",".join(calls[:30]))
           PY
-          cat > "$root/policy.py" <<'PY'
-          import hashlib
-          import os
-          import random
-          from gga.protocol import Action
-
-          class Agent:
-              def __init__(self):
-                  self.rng = random.Random(2731)
-                  self.i = 0
-                  self.previous = None
-
-              def step(self, obs, tools):
-                  self.i += 1
-                  im = getattr(obs, "image", None)
-                  h = hashlib.blake2s(im, digest_size=8).digest() if isinstance(im, bytes) else None
-                  change = int(h is not None and self.previous is not None and h != self.previous)
-                  self.previous = h
-                  tool, params = "skip", {}
-                  if os.environ["GGA_PROBE_POLICY"] == "active" and self.i % 4 == 1:
-                      key = self.rng.choice(("Space", "ArrowUp", "ArrowLeft", "ArrowRight"))
-                      if self.i % 8 == 1:
-                          tool, params = "press_key", {"key": key}
-                      else:
-                          tool, params = "sequence", {"steps": [{"keys": [key], "duration_ms": 400}]}
-                  with open(os.environ["GGA_PROBE_COUNTS"], "a", encoding="ascii") as f:
-                      f.write(f"{tool} {change}\n")
-                  return Action(tool, params)
-          PY
-          cat > "$root/summarize.py" <<'PY'
-          import collections
-          import pathlib
-          import re
-          import sys
-
-          mode, rc, seconds, counts, log = sys.argv[1:]
-          p = pathlib.Path(counts)
-          rows = [line.split() for line in p.read_text().splitlines()] if p.is_file() else []
-          kinds = collections.Counter(n for n, _ in rows)
-          changes = sum(int(c) for _, c in rows)
-          raw = pathlib.Path(log).read_text(errors="replace")
-          cleaned = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", raw)
-          scores = re.findall(r"(?im)^\s*(?:[-= ]+)?(?:final|terminal)\s+(?:game\s+)?(?:score|value)\s*[:=]\s*(-?\d+(?:\.\d+)?)\s*[.!]?\s*$", cleaned)
-          errors = len(re.findall(r"(?im)(?:invalid action|invalid tool|unknown tool|action rejected|traceback)", cleaned))
-          score = scores[-1] if len(scores) == 1 else "unverified"
-          print(f"mode={mode} exit={rc} elapsed_s={seconds} callbacks={len(rows)} "
-                f"press_key_emitted={kinds['press_key']} sequence_emitted={kinds['sequence']} "
-                f"changed_frames={changes} explicit_error_markers={errors} final_score={score}")
-          if int(rc) or not rows or errors or (mode == "active" and not (kinds["press_key"] and kinds["sequence"])):
-              raise SystemExit(1)
-          PY
-          cd "$(dirname "$(dirname "$game_py")")"
-          failed=0
-          for mode in noop active; do
-            export GGA_PROBE_POLICY="$mode"
-            export GGA_PROBE_COUNTS="$root/counts-$mode"
-            export GGA_E5_SCORE_FILE="$root/scores-$mode"
-            start=$SECONDS
-            rc=0
-            timeout 105s python -m gga.game --game off_line --agent "$root/policy.py" --minutes 1 >"$root/$mode.log" 2>&1 || rc=$?
-            python "$root/summarize.py" "$mode" "$rc" "$((SECONDS-start))" "$GGA_PROBE_COUNTS" "$root/$mode.log" || failed=1
-            python -c 'import json,pathlib,re,sys; p=pathlib.Path(sys.argv[1]); rows=[json.loads(s) for s in p.read_text().splitlines()] if p.is_file() else []; caller=rows[-1][0] if rows and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,60}",rows[-1][0]) else "unknown"; print(f"structured_score mode={sys.argv[2]} reads={len(rows)} last={rows[-1][1] if rows else None} caller={caller}"); sys.exit(0 if rows else 1)' "$GGA_E5_SCORE_FILE" "$mode" || failed=1
-          done
-          exit "$failed"
       - name: Remove transient competition files
         if: always()
         run: rm -rf "$RUNNER_TEMP/gga-private"
