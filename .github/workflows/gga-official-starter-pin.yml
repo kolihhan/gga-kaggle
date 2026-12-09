@@ -1,0 +1,45 @@
+name: GGA official Gemma starter pin
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-official-starter-pin.yml]
+permissions: {}
+jobs:
+  pin:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Retrieve and verify official starter public code only
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga-starter-v4"
+          mkdir -m 700 "$root"
+          trap 'rm -rf "$root"' EXIT
+          python -m pip install --quiet kaggle==2.2.5
+          if ! kaggle kernels pull martynaplomecka/gga-starter-gemma-4-31b-on-transformers/4 -p "$root" -m >"$root/pull.log" 2>&1; then
+            echo "Pinned public starter pull failed"
+            exit 1
+          fi
+          python - "$root" <<'PY'
+          import ast, hashlib, json, pathlib, re, sys
+          root=pathlib.Path(sys.argv[1])
+          meta=json.loads((root/"kernel-metadata.json").read_text())
+          nb=root/pathlib.Path(meta["code_file"]).name
+          data=nb.read_bytes()
+          parsed=json.loads(data)
+          allcode="\n".join("".join(c.get("source", [])) for c in parsed["cells"] if c["cell_type"]=="code")
+          print("pinned_starter_sha256="+hashlib.sha256(data).hexdigest())
+          for k in ("enable_internet","enable_gpu","machine_shape","competition_sources","model_sources","dataset_sources","kernel_sources"):
+              print(k+"="+json.dumps(meta.get(k)))
+          for k in ("run_local_gateway","GGAInferenceServer","KAGGLE_IS_COMPETITION_RERUN","local_files_only","off_line"):
+              print(f"has_{k}="+str(bool(re.search(r"\b"+k+r"\b",allcode))))
+          for line in allcode.splitlines():
+              if "gga.game" in line or re.match(r"^\s*(GAME|GAME_ID|MINUTES|MODEL_PATH)\s*=", line):
+                  print("public_starter_play_source="+line.strip()[:260])
+          assert meta.get("competition_sources")==["generalist-gaming-agent"]
+          assert meta.get("enable_internet") in (False,"false")
+          assert meta.get("enable_gpu") in (True,"true")
+          assert "GGAInferenceServer" in allcode and "run_local_gateway" in allcode
+          PY
