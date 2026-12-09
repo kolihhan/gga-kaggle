@@ -1,4 +1,4 @@
-name: GGA official harness smoke
+name: GGA official harness E4 paired control
 on:
   push:
     branches: [research/gga-kaggle-access-20261209]
@@ -36,44 +36,76 @@ jobs:
             echo 'Official bundle extraction failed.'
             exit 1
           fi
-      - name: Run a one-minute no-op control on the documented sample
+      - name: Run fixed active control and no-op against the same sample
         env:
           GGA_HEADLESS: '1'
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/gga-private"
           game_py="$(find "$root/unpacked" -path '*/gga/game.py' -print -quit)"
-          if [[ -z "$game_py" ]]; then
-            echo 'Official gga/game.py was not found.'
-            exit 1
-          fi
-          export GGA_PROBE_COUNT="$root/calls"
-          cat > "$root/noop.py" <<'PY'
+          test -n "$game_py"
+          cat > "$root/policy.py" <<'PY'
+          import hashlib
           import os
+          import random
           from gga.protocol import Action
 
           class Agent:
+              def __init__(self):
+                  self.rng = random.Random(2731)
+                  self.i = 0
+                  self.previous = None
+
               def step(self, obs, tools):
-                  with open(os.environ["GGA_PROBE_COUNT"], "a", encoding="ascii") as counter:
-                      counter.write("1\n")
-                  return Action("skip", {})
+                  self.i += 1
+                  im = getattr(obs, "image", None)
+                  h = hashlib.blake2s(im, digest_size=8).digest() if isinstance(im, bytes) else None
+                  change = int(h is not None and self.previous is not None and h != self.previous)
+                  self.previous = h
+                  tool, params = "skip", {}
+                  if os.environ["GGA_PROBE_POLICY"] == "active" and self.i % 4 == 1:
+                      key = self.rng.choice(("Space", "ArrowUp", "ArrowLeft", "ArrowRight"))
+                      if self.i % 8 == 1:
+                          tool, params = "press_key", {"key": key}
+                      else:
+                          tool, params = "sequence", {"steps": [{"keys": [key], "duration_ms": 400}]}
+                  with open(os.environ["GGA_PROBE_COUNTS"], "a", encoding="ascii") as f:
+                      f.write(f"{tool} {change}\n")
+                  return Action(tool, params)
+          PY
+          cat > "$root/summarize.py" <<'PY'
+          import collections
+          import pathlib
+          import re
+          import sys
+
+          mode, rc, seconds, counts, log = sys.argv[1:]
+          p = pathlib.Path(counts)
+          rows = [line.split() for line in p.read_text().splitlines()] if p.is_file() else []
+          kinds = collections.Counter(n for n, _ in rows)
+          changes = sum(int(c) for _, c in rows)
+          raw = pathlib.Path(log).read_text(errors="replace")
+          cleaned = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", raw)
+          scores = re.findall(r"(?im)^\s*(?:[-= ]+)?(?:final|terminal)\s+(?:game\s+)?(?:score|value)\s*[:=]\s*(-?\d+(?:\.\d+)?)\s*[.!]?\s*$", cleaned)
+          errors = len(re.findall(r"(?im)(?:invalid action|invalid tool|unknown tool|action rejected|traceback)", cleaned))
+          score = scores[-1] if len(scores) == 1 else "unverified"
+          print(f"mode={mode} exit={rc} elapsed_s={seconds} callbacks={len(rows)} "
+                f"press_key_emitted={kinds['press_key']} sequence_emitted={kinds['sequence']} "
+                f"changed_frames={changes} explicit_error_markers={errors} final_score={score}")
+          if int(rc) or not rows or errors or (mode == "active" and not (kinds["press_key"] and kinds["sequence"])):
+              raise SystemExit(1)
           PY
           cd "$(dirname "$(dirname "$game_py")")"
-          start=$SECONDS
-          set +e
-          timeout 100s python -m gga.game --game off_line --agent "$root/noop.py" --minutes 1 >"$root/harness.log" 2>&1
-          result=$?
-          set -e
-          calls=0
-          if [[ -f "$GGA_PROBE_COUNT" ]]; then calls="$(wc -l < "$GGA_PROBE_COUNT")"; fi
-          printf 'Official harness exit=%d elapsed_s=%d real_agent_callbacks=%d\n' "$result" "$((SECONDS-start))" "$calls"
-          if [[ "$result" != 0 || "$calls" -eq 0 ]]; then
-            if grep -q 'ModuleNotFoundError' "$root/harness.log"; then echo 'Runner dependency missing.'; fi
-            if grep -q 'unrecognized arguments' "$root/harness.log"; then echo 'Runner rejected CLI args.'; fi
-            if grep -Eiq 'executable doesn.t exist|browser.*closed' "$root/harness.log"; then echo 'Browser startup failed.'; fi
-            if grep -q 'Traceback' "$root/harness.log"; then echo 'Runner emitted a traceback.'; fi
-            exit 1
-          fi
+          failed=0
+          for mode in noop active; do
+            export GGA_PROBE_POLICY="$mode"
+            export GGA_PROBE_COUNTS="$root/counts-$mode"
+            start=$SECONDS
+            rc=0
+            timeout 105s python -m gga.game --game off_line --agent "$root/policy.py" --minutes 1 >"$root/$mode.log" 2>&1 || rc=$?
+            python "$root/summarize.py" "$mode" "$rc" "$((SECONDS-start))" "$GGA_PROBE_COUNTS" "$root/$mode.log" || failed=1
+          done
+          exit "$failed"
       - name: Remove transient competition files
         if: always()
         run: rm -rf "$RUNNER_TEMP/gga-private"
