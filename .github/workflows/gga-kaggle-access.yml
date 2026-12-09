@@ -1,4 +1,4 @@
-name: GGA scoring contract preflight
+name: GGA local gateway output boundary
 on:
   push:
     branches: [research/gga-kaggle-access-20261209]
@@ -16,7 +16,7 @@ jobs:
     steps:
       - name: Install runner dependencies
         run: |
-          python -m pip install --quiet kaggle==2.2.5
+          python -m pip install --quiet kaggle==2.2.5 polars pyarrow grpcio protobuf pandas
       - name: Download official files without publishing them
         env:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
@@ -35,76 +35,52 @@ jobs:
             echo 'Official bundle extraction failed.'
             exit 1
           fi
-      - name: Locate scoring semantics without starting games
+      - name: Verify local gateway output and allowed scope
         run: |
           set -euo pipefail
-          python - "$RUNNER_TEMP/gga-private/unpacked" <<'PY'
-          import ast, json, pathlib, re, sys
-          root = pathlib.Path(sys.argv[1])
-          game = next(root.glob("**/gga/game.py"), None)
-          if not game:
-              raise SystemExit("Official runner not found")
-          project = game.parent.parent
-          def fn(n):
-              return isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-          def call_name(n):
-              return getattr(n, "attr", getattr(n, "id", ""))
-          def is_score(k):
-              return bool(re.search(r"score|result|metric|reward|predict|gateway|parquet|serv", k))
-          def call_names(n):
-              return sorted({call_name(c.func) for c in ast.walk(n) if isinstance(c, ast.Call) and call_name(c.func)})
-          def key_names(n):
-              return sorted({c.value for c in ast.walk(n) if isinstance(c, ast.Constant) and type(c.value) is str and re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,48}", c.value) and is_score(c.value)})
-          t = ast.parse(game.read_text())
-          for n in (n for n in ast.walk(t) if fn(n)):
-              names = call_names(n)
-              if n.name == "get_score":
-                  returns = [r.value for r in ast.walk(n) if isinstance(r, ast.Return)]
-                  print("runner_score_return_shapes=" + json.dumps([("None" if x is None or isinstance(x, ast.Constant) and x.value is None else (call_name(x.func) if isinstance(x,ast.Call) else type(x).__name__)) for x in returns]))
-                  print("runner_score_api_calls=" + ",".join(names))
-                  print("runner_score_related_keys=" + ",".join(key_names(n)))
-                  print("runner_score_conditional_names=" + ",".join(sorted({(call_name(c) if isinstance(c,(ast.Name,ast.Attribute)) else "") for node in ast.walk(n) if isinstance(node,ast.If) for c in ast.walk(node.test)} - {""})))
-              elif "get_score" in names:
-                  print("runner_score_caller=" + n.name + ";report_or_output_calls=" + ",".join(k for k in names if is_score(k) or k in ("print","write","dump","get")))
-                  print("runner_score_caller_keys=" + ",".join(key_names(n)))
-          manifests = [project/"games.json", game.parent/"games.json"]
-          for m in [m for m in manifests if m.is_file()][:1]:
-              d=json.loads(m.read_text())
-              def find_known(obj):
-                  if type(obj) is dict:
-                      if type(obj.get("off_line")) is dict:
-                          return obj["off_line"]
-                      if any(obj.get(k) == "off_line" for k in ("id","game","name","slug","game_id")):
-                          return obj
-                      for v in obj.values():
-                          hit=find_known(v)
-                          if hit is not None:
-                              return hit
-                  if type(obj) is list:
-                      for v in obj:
-                          hit=find_known(v)
-                          if hit is not None:
-                              return hit
-                  return None
-              config=find_known(d)
-              print("public_off_line_config_found=" + str(config is not None))
-              if config:
-                  for k in ("score", "scoring", "score_js", "score_script", "score_path", "score_key", "get_score", "score_function", "floor", "human", "normalization"):
-                      if k in config:
-                          print("public_off_line_field=" + k + ";type=" + type(config[k]).__name__ + ";empty=" + str(not bool(config[k])))
-          for dirname in ("kaggle_evaluation","submission"):
-              d=project/dirname
-              pp=list(d.rglob("*.py")) if d.is_dir() else []
-              print(f"{dirname}_python_files={len(pp)}")
-              for f in pp[:25]:
-                  try:
-                      t=ast.parse(f.read_text())
-                  except (SyntaxError, UnicodeError):
-                      continue
-                  names=sorted({n.name for n in ast.walk(t) if isinstance(n,(ast.ClassDef,ast.FunctionDef,ast.AsyncFunctionDef)) and is_score(n.name)})
-                  calls=sorted(k for k in call_names(t) if is_score(k))
-                  if names or calls:
-                      print("official_package=" + dirname + ";interfaces=" + ",".join(names[:30]) + ";related_calls=" + ",".join(calls[:30]))
+          root="$RUNNER_TEMP/gga-private"
+          p="$(find "$root/unpacked" -path '*/gga/game.py' -print -quit)"
+          test -n "$p"
+          cd "$(dirname "$(dirname "$p")")"
+          export PRIVATE_ROOT="$root"
+          python - <<'PY'
+          import ast, pathlib, re
+          p=next(pathlib.Path("kaggle_evaluation").rglob("gga_inference_server.py"))
+          tree=ast.parse(p.read_text())
+          fn=next(n for n in ast.walk(tree) if isinstance(n,ast.FunctionDef) and n.name=="run_local_gateway")
+          def name(n):
+              return getattr(n,"attr",getattr(n,"id",""))
+          calls={name(n.func) for n in ast.walk(fn) if isinstance(n,ast.Call)}
+          allow={"DataFrame","LazyFrame","write_parquet","to_parquet","Path","mkdir","print"}
+          if len(fn.body)>20 or calls-allow:
+              print("local_gateway_execution=not_started_unproven_scope")
+              print("gateway_allowed_calls="+",".join(sorted(calls&allow)))
+              raise SystemExit(3)
+          if not calls&{"write_parquet","to_parquet"}:
+              raise SystemExit("Local gateway has no recognized parquet writer")
+          p_paths=[n.value for n in ast.walk(fn) if isinstance(n,ast.Constant) and isinstance(n.value,str) and n.value.endswith(".parquet")]
+          if len(p_paths)!=1 or p_paths[0] not in ("submission.parquet","/kaggle/working/submission.parquet"):
+              raise SystemExit("Unexpected output path, did not invoke")
+          print("local_gateway_scope=single_placeholder_only")
+          PY
+          mkdir -p /kaggle/working 2>/dev/null || sudo install -d -o "$(id -u)" -g "$(id -g)" /kaggle/working
+          if ! python - <<'PY' >"$root/gateway.log" 2>&1
+          from kaggle_evaluation.gga.gga_inference_server import GGAInferenceServer
+          GGAInferenceServer().run_local_gateway()
+          PY
+          then
+            echo "local_gateway_execution=failed"
+            exit 1
+          fi
+          python - <<'PY'
+          from pathlib import Path
+          import polars as pl
+          options=(Path("submission.parquet"),Path("/kaggle/working/submission.parquet"))
+          out=next((p for p in options if p.is_file()),None)
+          if out is None: raise SystemExit("No placeholder output found")
+          df=pl.read_parquet(out)
+          print(f"local_gateway_execution=success placeholder_rows={df.height} placeholder_columns={df.width} official_gameplay_scores=0")
+          out.unlink()
           PY
       - name: Remove transient competition files
         if: always()
