@@ -6,9 +6,14 @@ on:
 permissions: {}
 jobs:
   pin:
+    permissions:
+      contents: read
     runs-on: ubuntu-24.04
     timeout-minutes: 6
     steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: Retrieve and verify official starter public code only
         env:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
@@ -41,5 +46,11 @@ jobs:
           assert meta.get("competition_sources")==["generalist-gaming-agent"]
           assert meta.get("enable_internet") in (False,"false")
           assert meta.get("enable_gpu") in (True,"true")
-          assert "GGAInferenceServer" in allcode and "run_local_gateway" in allcode
+          assert "GGAInferenceServer" in allcode and "KAGGLE_IS_COMPETITION_RERUN" in allcode
+          print("last_code_cell_server_calls="+",".join(re.findall(r"\b(?:run_local_gateway|run|serve)\s*\(","".join([c for c in parsed["cells"] if c["cell_type"]=="code"][-1]["source"]))))
+          print("last_code_cell_has_rerun_guard="+str("KAGGLE_IS_COMPETITION_RERUN" in "".join([c for c in parsed["cells"] if c["cell_type"]=="code"][-1]["source"])))
           PY
+          for game in asteroid_capitalist blarglike cavebots off_line; do
+            python -B baselines/prepare_gemma4_starter.py --source "$root" --target "$root/$game" --owner smoke --game "$game"
+          done
+          kaggle kernels push --help | grep -E -- "accelerator|timeout|no-run"
