@@ -1,4 +1,4 @@
-name: GGA Kaggle access check
+name: GGA official harness smoke
 on:
   push:
     branches: [research/gga-kaggle-access-20261209]
@@ -9,40 +9,71 @@ permissions: {}
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Install pinned official CLI
-        run: python -m pip install --quiet kaggle==2.2.5
-      - name: Verify read-only access to the official games manifest
+    timeout-minutes: 12
+    defaults:
+      run:
         shell: bash
+    steps:
+      - name: Install runner dependencies
+        run: |
+          python -m pip install --quiet kaggle==2.2.5 playwright==1.60.0 pillow
+          python -m playwright install --with-deps chromium
+      - name: Download official files without publishing them
         env:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
         run: |
           set -euo pipefail
-          if [[ -z "${KAGGLE_API_TOKEN:-}" ]]; then
-            echo 'KAGGLE_API_TOKEN is not available to this workflow.'
+          root="$RUNNER_TEMP/gga-private"
+          mkdir -m 700 "$root" "$root/config" "$root/unpacked"
+          export KAGGLE_CONFIG_DIR="$root/config"
+          test -n "$KAGGLE_API_TOKEN"
+          if ! kaggle competitions download -c generalist-gaming-agent -p "$root" >"$root/download.log" 2>&1; then
+            echo 'Official bundle download failed.'
             exit 1
           fi
-          tmp="$(mktemp -d)"
-          trap 'rm -rf "$tmp"' EXIT
-          export KAGGLE_CONFIG_DIR="$tmp/config"
-          mkdir -m 700 "$KAGGLE_CONFIG_DIR"
-          if kaggle competitions download -c generalist-gaming-agent -f games.json -p "$tmp" >"$tmp/probe.log" 2>&1; then
-            if [[ -s "$tmp/games.json" || -s "$tmp/games.json.zip" ]]; then
-              echo 'Official GGA manifest download verified. No data retained.'
-            else
-              echo 'Request completed but no manifest file was found.'
-              exit 1
-            fi
-          else
-            if grep -Eiq '403|forbidden|accept.*rules' "$tmp/probe.log"; then
-              echo 'Kaggle denied access. Check competition enrollment for the token account.'
-            elif grep -Eiq '401|unauthorized' "$tmp/probe.log"; then
-              echo 'Kaggle rejected authentication.'
-            elif grep -Eiq '404|not found' "$tmp/probe.log"; then
-              echo 'Kaggle did not resolve this manifest path.'
-            else
-              echo 'Kaggle access check failed without a recognized error.'
-            fi
+          echo "Official archive bytes=$(stat -c%s "$root/generalist-gaming-agent.zip")"
+          if ! python -m zipfile -e "$root/generalist-gaming-agent.zip" "$root/unpacked" >"$root/extract.log" 2>&1; then
+            echo 'Official bundle extraction failed.'
             exit 1
           fi
+      - name: Run a one-minute no-op control on the documented sample
+        env:
+          GGA_HEADLESS: '1'
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga-private"
+          game_py="$(find "$root/unpacked" -path '*/gga/game.py' -print -quit)"
+          if [[ -z "$game_py" ]]; then
+            echo 'Official gga/game.py was not found.'
+            exit 1
+          fi
+          export GGA_PROBE_COUNT="$root/calls"
+          cat > "$root/noop.py" <<'PY'
+          import os
+          from gga.protocol import Action
+
+          class Agent:
+              def step(self, obs, tools):
+                  with open(os.environ["GGA_PROBE_COUNT"], "a", encoding="ascii") as counter:
+                      counter.write("1\n")
+                  return Action("skip", {})
+          PY
+          cd "$(dirname "$(dirname "$game_py")")"
+          start=$SECONDS
+          set +e
+          timeout 100s python -m gga.game --game off_line --agent "$root/noop.py" --minutes 1 >"$root/harness.log" 2>&1
+          result=$?
+          set -e
+          calls=0
+          if [[ -f "$GGA_PROBE_COUNT" ]]; then calls="$(wc -l < "$GGA_PROBE_COUNT")"; fi
+          printf 'Official harness exit=%d elapsed_s=%d real_agent_callbacks=%d\n' "$result" "$((SECONDS-start))" "$calls"
+          if [[ "$result" != 0 || "$calls" -eq 0 ]]; then
+            if grep -q 'ModuleNotFoundError' "$root/harness.log"; then echo 'Runner dependency missing.'; fi
+            if grep -q 'unrecognized arguments' "$root/harness.log"; then echo 'Runner rejected CLI args.'; fi
+            if grep -Eiq 'executable doesn.t exist|browser.*closed' "$root/harness.log"; then echo 'Browser startup failed.'; fi
+            if grep -q 'Traceback' "$root/harness.log"; then echo 'Runner emitted a traceback.'; fi
+            exit 1
+          fi
+      - name: Remove transient competition files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/gga-private"
