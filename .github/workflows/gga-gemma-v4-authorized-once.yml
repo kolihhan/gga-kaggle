@@ -1,0 +1,98 @@
+name: GGA authorized private Gemma V4 run (once)
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-gemma-v4-authorized-once.yml]
+permissions:
+  contents: read
+concurrency:
+  group: gga-gemma-v4-one-approval-20261209
+  cancel-in-progress: false
+jobs:
+  launch:
+    if: github.run_number == 1 && github.run_attempt == 1 && github.actor == 'kolihhan'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Launch once on verified free quota; never submit
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(date -u +%F)" = 2026-12-09
+          test "$(date -u +%H%M)" -lt 1450
+          root="$(mktemp -d "$RUNNER_TEMP/gga-gemma-v4.XXXXXXXX")"
+          trap 'rm -rf "$root"' EXIT
+          export KAGGLE_CONFIG_DIR="$root/config"
+          mkdir -m 700 "$KAGGLE_CONFIG_DIR"
+          test -n "$KAGGLE_API_TOKEN"
+          python -m pip install --quiet kaggle==2.2.5
+          if ! kaggle kernels list --mine --csv >"$root/owned.csv" 2>"$root/owned.err"; then
+            echo "owner_preflight=unavailable no_push"
+            exit 1
+          fi
+          if ! kaggle quota --csv >"$root/quota.csv" 2>"$root/quota.err"; then
+            echo "quota_preflight=unavailable no_push"
+            exit 1
+          fi
+          if ! python - "$root" <<'PY'
+          import csv, pathlib, re, sys
+          d=pathlib.Path(sys.argv[1])
+          keys=list(csv.DictReader((d/"owned.csv").read_text().splitlines()))
+          owners={m.group(1).lower() for r in keys for v in r.values() if isinstance(v,str) for m in [re.fullmatch(r"([a-zA-Z0-9_-]+)/[a-zA-Z0-9_-]+",v.strip())] if m}
+          if owners!={"kolihhan"}:
+              raise SystemExit("owner_preflight=not_verified no_push")
+          g=[r for r in csv.DictReader((d/"quota.csv").read_text().splitlines()) if r.get("resource","").strip().upper()=="GPU"]
+          q=g[0].get("remaining","") if len(g)==1 else ""
+          m=re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(?:h|hours?)?\s*",q)
+          if not m or float(m.group(1))<0.5:
+              raise SystemExit("quota_preflight=not_verified_or_under_30_minutes no_push")
+          print("owner_preflight=verified gpu_quota_at_least_30_minutes=true")
+          PY
+          then
+            exit 1
+          fi
+          target=kolihhan/gga-gemma4-31b-v4-private-baseline
+          if kaggle kernels status "$target" >"$root/status-before.log" 2>&1; then
+            echo "fixed_notebook_already_exists_or_status_success no_push"
+            exit 1
+          fi
+          if ! grep -Eq '(^|[^0-9])404([^0-9]|$)|NOT_FOUND|[Nn]ot [Ff]ound' "$root/status-before.log"; then
+            echo "fixed_notebook_absence_unknown no_push"
+            exit 1
+          fi
+          if ! kaggle kernels pull martynaplomecka/gga-starter-gemma-4-31b-on-transformers/4 -p "$root/pulled" -m >"$root/pull.log" 2>&1; then
+            echo "pinned_source_pull=failed no_push"
+            exit 1
+          fi
+          python -B baselines/prepare_gemma4_starter.py --source "$root/pulled" --target "$root/launch" --owner kolihhan --game asteroid_capitalist
+          export KAGGLE_MAX_RETRIES=0
+          rc=0
+          timeout 130s kaggle kernels push -p "$root/launch" --accelerator NvidiaRtxPro6000 --timeout 1800 >"$root/push.log" 2>&1 || rc=$?
+          python - "$root/push.log" "$rc" <<'PY'
+          import re,sys,pathlib
+          s=pathlib.Path(sys.argv[1]).read_text(errors="replace")
+          v=re.search(r"(?:[Pp]ushed|[Vv]ersion)\s+(?:[Vv]ersion\s+)?(\d+)",s)
+          if sys.argv[2]=="0" and v:
+              print("kaggle_private_push=accepted version="+v.group(1))
+          elif sys.argv[2]=="0":
+              print("kaggle_private_push=exit_zero verify_remote_status")
+          else:
+              print("kaggle_private_push=not_confirmed no_retry")
+          PY
+          for delay in 0 4 8 12; do
+            sleep "$delay"
+            if kaggle kernels status "$target" >"$root/status-after.log" 2>&1; then
+              status="$(grep -Eio '\b(QUEUED|RUNNING|COMPLETE|ERROR|CANCELLED)\b' "$root/status-after.log" | tail -1)"
+              if [ -n "$status" ]; then
+                echo "kaggle_private_notebook_status=$status"
+                echo "kaggle_private_notebook_url=https://www.kaggle.com/code/$target"
+                exit 0
+              fi
+            fi
+          done
+          echo "kaggle_private_notebook_status=unknown no_retry"
+          exit 1
