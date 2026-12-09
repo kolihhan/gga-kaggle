@@ -68,4 +68,40 @@ jobs:
           if files is not None:
               for name in ("submission.parquet","metrics.json","results.json","score.json","game_results.parquet","actions.jsonl"):
                   print("output_known_file_"+name+"="+str(bool(re.search(r"(?m)(?:^|[/,\s])"+re.escape(name)+r"(?:$|[,\s])", files))).lower())
+          import ast, hashlib, json, pathlib, tempfile
+          with tempfile.TemporaryDirectory() as d:
+              p = subprocess.run(["kaggle", "kernels", "pull", "martynaplomecka/gga-starter-gemma-4-31b-on-transformers/4", "-p", d, "-m"], capture_output=True, timeout=45)
+              if p.returncode!=0:
+                  raise SystemExit("official_pinned_source_unavailable")
+              paths=list(pathlib.Path(d).glob("*.ipynb"))
+              assert len(paths)==1
+              src=paths[0].read_bytes()
+              assert hashlib.sha256(src).hexdigest()=="fd17da8dcd6e48813f12d1d2a20465db44f707763766851d0be98cbf316e3558"
+              print("pinned_public_source_match=true")
+              cells=json.loads(src)["cells"]
+              for i,cell in enumerate(cells):
+                  if cell["cell_type"]!="code": continue
+                  lines="".join(cell["source"]).splitlines()
+                  txt="\n".join(x if not x.lstrip().startswith(("%","!")) else "" for x in lines)
+                  try: tree=ast.parse(txt)
+                  except SyntaxError:
+                      print(f"public_cell={i} parse=unavailable")
+                      continue
+                  keep={"Game","run","run_local_gateway","from_pretrained","play","play_game","step","generate","start","serve","write_parquet","to_parquet","getenv","get_ipython"}
+                  def nm(x):
+                      if isinstance(x,ast.Call):return nm(x.func)
+                      if isinstance(x,ast.Name):return x.id
+                      if isinstance(x,ast.Attribute):return x.attr
+                      return "_"
+                  def scope(body, depth=0):
+                      for n in body:
+                          if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef)): continue
+                          if isinstance(n,ast.If):
+                              predicates=sorted(set(re.findall(r"\b(?:KAGGLE_IS_COMPETITION_RERUN|KAGGLE_KERNEL_RUN_TYPE|INFERENCE|PLAY|RUN_GAME|DEV_MODE)\b",ast.unparse(n.test))))
+                              print(f"public_cell={i} conditional_depth={depth} flags={','.join(predicates) or '-'}")
+                              scope(n.body,depth+1);scope(n.orelse,depth+1);continue
+                          calls=sorted({nm(z) for z in ast.walk(n) if isinstance(z,ast.Call)} & keep)
+                          if calls: print(f"public_cell={i} depth={depth} calls={','.join(calls)}")
+                  scope(tree.body)
+                  print(f"public_cell={i} code_lines={len(lines)} game_assignment={bool(re.search(r'(?m)^GAME\s*=',txt))} commented_play_example={any(re.search(r'(?i)^\s*#.*(?:Game\(|\.play\(|\.step\(|play_game\()',x) for x in lines)}")
           PY
