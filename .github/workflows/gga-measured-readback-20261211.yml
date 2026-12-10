@@ -1,0 +1,72 @@
+name: GGA measured private readback (no compute)
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-measured-readback-20261211.yml]
+permissions:
+  contents: read
+jobs:
+  read:
+    if: github.run_attempt == 1 && github.actor == 'kolihhan'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    steps:
+      - name: Read exact private Kaggle V1; encrypt only numeric aggregates
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(date -u +%F)" = 2026-12-10
+          root="$(mktemp -d)"
+          trap 'rm -rf "$root"' EXIT
+          export KAGGLE_CONFIG_DIR="$root/config" KAGGLE_MAX_RETRIES=0
+          mkdir "$KAGGLE_CONFIG_DIR" "$root/out"
+          python -m pip install --quiet kaggle==2.2.5
+          target=kolihhan/gga-v4-measured-20261210-603f2d50
+          s=UNKNOWN
+          for attempt in 1 2 3 4 5 6 7; do
+            timeout 20 kaggle kernels status "$target" >"$root/status" 2>&1 || true
+            s="$(grep -Eio '\b(QUEUED|RUNNING|COMPLETE|ERROR|CANCELLED)\b' "$root/status" | tail -1 || true)"
+            echo "kaggle_measured_status=${s:-UNKNOWN}"
+            case "$s" in COMPLETE|ERROR|CANCELLED) break;; esac
+            [ "$attempt" -eq 7 ] || sleep 50
+          done
+          case "$s" in COMPLETE|ERROR) ;; *) exit 0;; esac
+          if ! timeout 65 kaggle kernels output "$target/1" -p "$root/out" --file-pattern '^gga-practice-metrics\.json$' >"$root/download" 2>&1; then
+            echo "gga_exact_v1_metrics_unavailable"
+            exit 0
+          fi
+          cat > "$root/key.pub" <<'PUBLIC_KEY'
+          -----BEGIN PUBLIC KEY-----
+          MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEArl3EdqT78AC3UwQdivHe
+          zgIM4cSEag6teFuegTNKbSUtPDM4N7D+tr74673B6w6tDgp1BciY94H2qMRcvJis
+          wTfgkfqyISOPjI0TCKfgjzgYiOpq2BydoWWaW7aKBTxU/BGc7pN6EbDdGZUyi0tE
+          7H8JjJOS4taDmT4Er/LNYPRKrS4ZzFjjSqzNvw28fNdKSw/swKxJmVRa2ZfCbVUQ
+          D59XL7U2Hh0FJe/DLzCvcQVVvolAR7zsIx8Da3mUMpZibbKetC0DJVJBxiIslE+J
+          MS0HHSwtNUBsghzv1tu03zDE+0PYJJ8tMCSWhSlc3P3WAxfzgKIvukeAdmj1aNuV
+          oGj3j6UKGNuqp57K0DeKtM712yhKUrmQ7ePSQ0uc6A2dsbGQw6Wo6PqMc4E64OJu
+          UZMZQIxqkxRDCDyusazmASfY+a1ZPW8hy4IDRnMWg/bmm6c6Ydb+7tDsp41DFiWY
+          Zku8IYNGhw2k0c0vPVF6VQtuIMitmpPZ6BcE7gHnuR7FAgMBAAE=
+          -----END PUBLIC KEY-----
+          PUBLIC_KEY
+          if ! python - "$root" <<'PY'
+          import json, math, pathlib, sys
+          d=pathlib.Path(sys.argv[1])
+          m=json.loads((d/'out'/'gga-practice-metrics.json').read_text())
+          columns=('observations','inferences','accepted_skip','accepted_non_skip','refused','terminal','inference_ms_p95','terminal_race','real_agent_evidence','wall_seconds')
+          assert isinstance(m,list) and len(m)==2 and [a.get('arm') for a in m]==['noop','active']
+          v=[[a[k] for k in columns] for a in m]
+          assert all(x is None or type(x) == bool or (type(x) in (int,float) and math.isfinite(x)) for arm in v for x in arm)
+          b=json.dumps(v,allow_nan=False,separators=(',',':')).encode()
+          assert len(b)<=300
+          (d/'report').write_bytes(b)
+          PY
+          then
+            echo gga_measured_schema_not_verified
+            exit 0
+          fi
+          openssl pkeyutl -encrypt -pubin -inkey "$root/key.pub" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in "$root/report" -out "$root/report.enc"
+          printf 'GGA_ENCRYPTED_AGGREGATES '
+          base64 -w0 "$root/report.enc"
+          printf '\n'
