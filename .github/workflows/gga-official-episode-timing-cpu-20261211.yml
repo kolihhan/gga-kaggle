@@ -1,0 +1,88 @@
+# Hypothesis: the 100s first-pair timeout comes from one blocking Game call.
+# Reproduce only one public Asteroid episode, no scoring, no GPU.
+# Log successful boundary and wall time per call; stop with the last reached boundary.
+# Keep the first opening sequence unchanged. Do not rerun the full pair.
+name: GGA Phase 0 local practice one-episode timing
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-official-episode-timing-cpu-20261211.yml]
+permissions: {}
+jobs:
+  hold-pair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Prepare standard CPU runner
+        run: |
+          python -m pip install --quiet kaggle==2.2.5 playwright==1.60.0 pillow
+          python -m playwright install --with-deps chromium >/dev/null
+      - name: Read official Kaggle practice package into runner only
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga-timing-private"
+          mkdir -m 700 "$root" "$root/config" "$root/unpacked"
+          export KAGGLE_CONFIG_DIR="$root/config"
+          test -n "$KAGGLE_API_TOKEN"
+          kaggle competitions download -c generalist-gaming-agent -p "$root" > "$root/access.log" 2>&1 || { echo 'Official package unavailable'; exit 1; }
+          python -m zipfile -e "$root/generalist-gaming-agent.zip" "$root/unpacked" > "$root/unpack.log" 2>&1
+      - name: Time one official public local Asteroid episode
+        env:
+          GGA_HEADLESS: '1'
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga-timing-private"
+          f="$(find "$root/unpacked" -path '*/gga/game.py' -print -quit)"
+          test -n "$f"
+          cat > "$root/timing.py" <<'PY'
+          import json,time
+          from importlib import import_module
+          from tempfile import TemporaryDirectory
+          
+          start=time.monotonic()
+          last="import"
+          def emit(stage,kind,**extra):
+              print("GGA_STAGE "+json.dumps(dict(stage=stage,kind=kind,t=round(time.monotonic()-start,3),**extra)),flush=True)
+          def call(stage,fn,ack=False):
+              global last
+              last=stage
+              emit(stage,"begin")
+              t=time.monotonic()
+              try:
+                  result=fn()
+              except Exception as exc:
+                  emit(stage,"error",error_type=type(exc).__name__,duration_s=round(time.monotonic()-t,3))
+                  raise
+              e={"duration_s":round(time.monotonic()-t,3)}
+              if ack:
+                  e["accepted"]=isinstance(result,dict) and result.get("ok") is True
+              emit(stage,"done",**e)
+              return result
+          
+          Game=call("import",lambda:import_module("gga.game").Game)
+          with TemporaryDirectory() as scratch:
+              g=call("construct",lambda:Game("asteroid_capitalist",video_dir=scratch))
+              try:
+                  call("initialize",lambda:g.initialize({"minutes":0.25}))
+                  call("obs_before",g.get_observation)
+                  reply=call("opening_sequence",lambda:g.handle_tool("sequence",{"steps":[{"keys":["ArrowRight"],"duration_ms":2400}]}),ack=True)
+                  if not isinstance(reply,dict) or reply.get("ok") is not True:
+                      raise RuntimeError("opening sequence not accepted")
+                  call("obs_after",g.get_observation)
+                  call("skip_after",lambda:g.handle_tool("skip",{}),ack=True)
+              finally:
+                  call("stop",g.stop)
+          emit("episode","done")
+          PY
+          cd "$(dirname "$(dirname "$f")")"
+          export PYTHONPATH="$PWD"
+          rc=0
+          timeout 45s python -u "$root/timing.py" > "$root/timing.log" 2>&1 || rc=$?
+          grep -E '^GGA_STAGE \{' "$root/timing.log" || true
+          echo "timing_exit=$rc"
+          exit "$rc"
+      - name: Remove private runner files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/gga-timing-private"
