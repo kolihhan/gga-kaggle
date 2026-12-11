@@ -1,0 +1,240 @@
+# Fixed Off Line action script; compare explicit neutral to skip at matched 0.65s.
+# One pair screening test. Two OCR views on rendered images only must agree on
+# equal zero starts and 3 checkpoints per arm; require at least +3 visible points.
+# No hidden state, Kaggle score, model or GPU.
+name: GGA Phase 0 Off Line player HUD score pair CPU
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-offline-hud-visible-ab-20261211.yml]
+permissions: {}
+jobs:
+  hold-pair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Prepare standard CPU runner
+        run: |
+          python -m pip install --quiet kaggle==2.2.5 playwright==1.60.0 pillow
+          python -m playwright install --with-deps chromium >/dev/null
+          sudo apt-get install -y -qq tesseract-ocr >/dev/null
+      - name: Read official Kaggle practice package into runner only
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga-hold-private"
+          mkdir -m 700 "$root" "$root/config" "$root/unpacked"
+          export KAGGLE_CONFIG_DIR="$root/config"
+          test -n "$KAGGLE_API_TOKEN"
+          kaggle competitions download -c generalist-gaming-agent -p "$root" > "$root/access.log" 2>&1 || { echo 'Official package unavailable'; exit 1; }
+          python -m zipfile -e "$root/generalist-gaming-agent.zip" "$root/unpacked" > "$root/unpack.log" 2>&1
+      - name: Test paired actions on official public local Off Line only
+        env:
+          GGA_HEADLESS: '1'
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga-hold-private"
+          f="$(find "$root/unpacked" -path '*/gga/game.py' -print -quit)"
+          test -n "$f"
+          cat > "$root/probe.py" <<'PY'
+          import base64,io,json,re,subprocess,sys,tempfile,time
+          from PIL import Image,ImageOps
+          from playwright._impl._page import Page as NativePage
+          latest_screenshot=None
+          screenshot_calls=0
+          shot=NativePage.screenshot
+          async def observed_shot(self,*args,**kwargs):
+              global latest_screenshot,screenshot_calls
+              result=await shot(self,*args,**kwargs)
+              if isinstance(result,bytes):
+                  latest_screenshot=result
+                  screenshot_calls+=1
+              return result
+          def decode(_):
+              if latest_screenshot is None:
+                  return None
+              try:
+                  with Image.open(io.BytesIO(latest_screenshot)) as im:
+                      return im.copy()
+              except OSError:
+                  return None
+          def hud(im):
+              if im is None:
+                  return None
+              g=im.convert("RGB")
+              # Original public Off Line MIT HUD draws dodgerblue digits at 20,20
+              # on a 512x512 canvas. Restrict OCR to that player-visible region.
+              g=g.crop((int(.018*g.width),int(.018*g.height),int(.24*g.width),int(.15*g.height)))
+              found=[]
+              for threshold in (35,70):
+                  px=list(g.getdata())
+                  mono=Image.new("L",g.size)
+                  mono.putdata([0 if b-r>=threshold and b>g0 else 255 for r,g0,b in px])
+                  bounds=ImageOps.invert(mono).getbbox()
+                  if bounds is None:
+                      return None
+                  mono=ImageOps.expand(mono.crop(bounds),border=8,fill=255)
+                  mono=mono.resize((mono.width*4,mono.height*4))
+                  b=io.BytesIO()
+                  mono.save(b,format="PNG")
+                  txt=subprocess.run(["tesseract","stdin","stdout","--psm","7","-c","tessedit_char_whitelist=0123456789"],input=b.getvalue(),capture_output=True,timeout=4).stdout.decode("utf-8",errors="replace").strip()
+                  found.append(int(txt) if re.fullmatch(r"\d{1,4}",txt) else None)
+              return found[0] if found[0] is not None and found[0]==found[1] else None
+          started=time.monotonic()
+          def milestone(label):
+              print(f'GGA_STAGE {label} {time.monotonic()-started:.3f}',flush=True)
+          import ast,inspect
+          from pathlib import Path
+          from playwright._impl._input import Keyboard
+          from playwright._impl._cdp_session import CDPSession
+          events=[]
+          allowed={"ArrowRight","ArrowLeft"}
+          def wraps_keyboard(kind, original):
+              async def observed(self,key,*args,**kwargs):
+                  ret=await original(self,key,*args,**kwargs)
+                  if key in allowed:
+                      events.append((time.monotonic(),key,kind,"playwright_keyboard"))
+                  return ret
+              return observed
+          def install(found):
+              for method,kind in ((("down","keydown"),("up","keyup")) if found["keyboard_calls"] else ()):
+                  orig=getattr(Keyboard,method)
+                  if not inspect.iscoroutinefunction(orig):
+                      raise RuntimeError("Unexpected Playwright keyboard API")
+                  setattr(Keyboard,method,wraps_keyboard(kind,orig))
+              if not found["dispatch_literals"]:
+                  return
+              orig=CDPSession.send
+              async def send(self,method,params=None,*args,**kwargs):
+                  ret=await orig(self,method,params,*args,**kwargs)
+                  if method=="Input.dispatchKeyEvent" and isinstance(params,dict):
+                      key=params.get("key") or params.get("code")
+                      kind={"rawKeyDown":"keydown","keyDown":"keydown","keyUp":"keyup"}.get(params.get("type"))
+                      if key in allowed and kind:
+                          events.append((time.monotonic(),key,kind,"cdp_dispatch"))
+                  return ret
+              CDPSession.send=send
+          def inspect_source():
+              counts=dict(python_files=0,playwright_imports=0,keyboard_calls=0,dispatch_literals=0)
+              for f in Path("gga").rglob("*.py"):
+                  try:
+                      t=ast.parse(f.read_text(encoding="utf-8"))
+                  except (UnicodeError,SyntaxError):
+                      continue
+                  counts["python_files"]+=1
+                  for n in ast.walk(t):
+                      if isinstance(n,ast.ImportFrom) and (n.module or "").startswith("playwright"):
+                          counts["playwright_imports"]+=1
+                      if isinstance(n,ast.Attribute) and n.attr=="keyboard":
+                          counts["keyboard_calls"]+=1
+                      if isinstance(n,ast.Constant) and n.value in ("Input.dispatchKeyEvent","keyboardDown","keyboardUp"):
+                          counts["dispatch_literals"]+=1
+              return counts
+          def summarize(arm,accepted,dt,series):
+              down=next((t for t,k,e,_ in series if (k,e)==("ArrowRight","keydown")),None)
+              up=next((t for t,k,e,_ in series if (k,e)==("ArrowRight","keyup") and down is not None and t>down),None)
+              left=next((t for t,k,e,_ in series if (k,e)==("ArrowLeft","keydown")),None)
+              return dict(arm=arm,accepted=accepted,intervention_s=round(dt,3),
+                  hold_s=round(up-down,3) if up is not None else None,
+                  left_after_right=left is not None and down is not None and left>down,observed_events=len(series),sources=sorted({s for _,_,_,s in series}),
+                  pattern=[(k,e) for _,k,e,_ in series[:12]])
+          def run(arm):
+              from gga.game import Game
+              with tempfile.TemporaryDirectory() as video:
+                  game=Game("off_line",video_dir=video)
+                  def act(tool,key=None):
+                      params={"steps":[{"keys":[key],"duration_ms":2400}]} if key else {}
+                      if tool=="key_up":
+                          params={"key":"ArrowRight"}
+                      if tool=="press_key":
+                          params={"key":"Space"}
+                      result=game.handle_tool(tool,params)
+                      return isinstance(result,dict) and result.get("ok") is True
+                  try:
+                      game.initialize({"minutes":0.25})
+                      milestone("initialized")
+                      game.get_observation()
+                      started_game=act("press_key")
+                      if not started_game:
+                          return {"arm":arm,"setup_accepted":False,"accepted":[False,False]}
+                      first=decode(game.get_observation())
+                      events.clear()
+                      t0=time.monotonic()
+                      ok0=act("sequence","ArrowRight")
+                      milestone("opening_sent")
+                      time.sleep(max(0,.65-(time.monotonic()-t0)))
+                      game.get_observation()
+                      dt=time.monotonic()-t0
+                      t1=time.monotonic()
+                      ok1=act("key_up" if arm=="release" else "skip")
+                      milestone("intervention_sent")
+                      frames=[]
+                      decisions=0
+                      for q in range(18):
+                          if game.is_terminal():
+                              break
+                          obs=game.get_observation()
+                          if q in (11,14,17):
+                              frames.append(decode(obs))
+                          if not act("skip"):
+                              break
+                          decisions+=1
+                      u=next((t for t,k,e,_ in events if (k,e)==("ArrowRight","keyup") and t>=t1),None)
+                      x=summarize(arm,[ok0,ok1],dt,list(events))
+                      x["release_lag_s"]=round(u-t1,3) if u is not None else None
+                      x["decisions"]=decisions
+                      x["captured"]=sum(im is not None for im in frames)
+                      x["shot_calls"]=screenshot_calls
+                      x["initial_score"]=hud(first)
+                      x["visible_scores"]=[hud(im) for im in frames]
+                      return x
+                  finally:
+                      game.stop()
+                      milestone("stopped")
+          if __name__=="__main__":
+              mode,*args=sys.argv[1:]
+              if mode in {"keep","release"} and len(args)==1:
+                  with open(args[0],encoding="utf-8") as f:
+                      found=json.load(f)
+                  if not (found["keyboard_calls"] or found["dispatch_literals"]):
+                      raise SystemExit(3)
+                  install(found)
+                  NativePage.screenshot=observed_shot
+                  milestone("start")
+                  print("GGA_ARM "+json.dumps(run(mode),sort_keys=True),flush=True)
+              elif mode=="inspect" and not args:
+                  print(json.dumps(inspect_source(),sort_keys=True),flush=True)
+              elif mode=="aggregate" and len(args)==2:
+                  def row(p):
+                      with open(p,encoding="utf-8",errors="replace") as f:
+                          return next((json.loads(x[8:]) for x in f if x.startswith("GGA_ARM ")),None)
+                  k,r=map(row,args)
+                  controls=bool(k and r and all(k["accepted"]) and all(r["accepted"]) and
+                      k.get("decisions")==r.get("decisions")==18 and
+                      abs(k["intervention_s"]-r["intervention_s"])<=.25 and r["release_lag_s"] is not None)
+                  verified=bool(controls and k.get("initial_score")==r.get("initial_score")==0 and
+                      all(len(x.get("visible_scores",[]))==3 and all(v is not None for v in x["visible_scores"]) for x in (k,r)))
+                  delta=max(r["visible_scores"])-max(k["visible_scores"]) if verified else None
+                  print("GGA_VISIBLE "+json.dumps({"controls":controls,"verified":verified,"delta":delta,"keep":k,"release":r},sort_keys=True),flush=True)
+                  raise SystemExit(0 if verified else 2)
+              else:
+                  raise SystemExit(2)
+          PY
+          cd "$(dirname "$(dirname "$f")")"
+          export PYTHONPATH="$PWD"
+          python -m py_compile "$root/probe.py"
+          python "$root/probe.py" inspect > "$root/source.json"
+          printf "GGA_SOURCE "
+          cat "$root/source.json"
+          python -c 'import json,sys; a=json.load(open(sys.argv[1])); sys.exit(0 if a["keyboard_calls"] or a["dispatch_literals"] else 3)' "$root/source.json"
+          for arm in keep release; do
+            rc=0
+            timeout --kill-after=3s 55s python -u "$root/probe.py" "$arm" "$root/source.json" > "$root/$arm.log" 2>&1 || rc=$?
+            echo "arm=$arm exit=$rc"
+            grep -E '^(GGA_ARM \{|GGA_STAGE (start|initialized|opening_sent|intervention_sent|stopped) [0-9]+\.[0-9]+$)' "$root/$arm.log" || true
+          done
+          python "$root/probe.py" aggregate "$root/keep.log" "$root/release.log"
+      - name: Remove private runner files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/gga-hold-private"
