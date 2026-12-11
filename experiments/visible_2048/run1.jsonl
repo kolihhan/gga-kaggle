@@ -1,0 +1,10 @@
+{"seed": 1049, "replace": false, "score": 1232, "invalid": 0, "replacements": 0, "presses": 120, "game_over": false, "wall_s": 4.872}
+{"seed": 1049, "replace": true, "score": 1232, "invalid": 0, "replacements": 0, "presses": 120, "game_over": false, "wall_s": 4.2}
+{"seed": 1277, "replace": true, "score": 1248, "invalid": 0, "replacements": 2, "presses": 120, "game_over": false, "wall_s": 4.776}
+{"seed": 1277, "replace": false, "score": 744, "invalid": 2, "replacements": 0, "presses": 101, "game_over": true, "wall_s": 3.994}
+{"seed": 1559, "replace": false, "score": 1248, "invalid": 1, "replacements": 0, "presses": 120, "game_over": false, "wall_s": 4.993}
+{"seed": 1559, "replace": true, "score": 892, "invalid": 0, "replacements": 3, "presses": 106, "game_over": true, "wall_s": 4.313}
+{"seed": 1831, "replace": true, "score": 1224, "invalid": 0, "replacements": 0, "presses": 120, "game_over": false, "wall_s": 5.294}
+{"seed": 1831, "replace": false, "score": 1224, "invalid": 0, "replacements": 0, "presses": 120, "game_over": false, "wall_s": 5.304}
+{"seed": 2063, "replace": false, "score": 1240, "invalid": 0, "replacements": 0, "presses": 120, "game_over": false, "wall_s": 4.57}
+{"seed": 2063, "replace": true, "score": 1240, "invalid": 0, "replacements": 0, "presses": 120, "game_over": false, "wall_s": 4.66}
