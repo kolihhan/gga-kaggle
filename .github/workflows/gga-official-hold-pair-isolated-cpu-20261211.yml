@@ -1,0 +1,138 @@
+# Phase 0 predeclared CPU test: keep a 2.4s ArrowRight sequence using skip,
+# or replace it with ArrowLeft at the same ~650ms boundary. AB/BA two pairs.
+# Success requires real acknowledgements, observed key release and >=0.4s hold
+# difference in both pairs under matched intervention timing. No score claim.
+# Fixed public sample, no model and no GPU. Each arm runs in its own process,
+# limited to 55s, and prints observation boundaries. If the hook sees no keyboard
+# events after successful arms, retire it; do not infer release from ACKs.
+name: GGA Phase 0 official hold replacement isolated CPU
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-official-hold-pair-isolated-cpu-20261211.yml]
+permissions: {}
+jobs:
+  hold-pair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Prepare standard CPU runner
+        run: |
+          python -m pip install --quiet kaggle==2.2.5 playwright==1.60.0 pillow
+          python -m playwright install --with-deps chromium >/dev/null
+      - name: Read official Kaggle practice package into runner only
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga-hold-private"
+          mkdir -m 700 "$root" "$root/config" "$root/unpacked"
+          export KAGGLE_CONFIG_DIR="$root/config"
+          test -n "$KAGGLE_API_TOKEN"
+          kaggle competitions download -c generalist-gaming-agent -p "$root" > "$root/access.log" 2>&1 || { echo 'Official package unavailable'; exit 1; }
+          python -m zipfile -e "$root/generalist-gaming-agent.zip" "$root/unpacked" > "$root/unpack.log" 2>&1
+      - name: Test paired actions on official public local Asteroid only
+        env:
+          GGA_HEADLESS: '1'
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga-hold-private"
+          f="$(find "$root/unpacked" -path '*/gga/game.py' -print -quit)"
+          test -n "$f"
+          cat > "$root/probe.py" <<'PY'
+          import json,re,sys,tempfile,time
+          started=time.monotonic()
+          def milestone(label):
+              print(f'GGA_STAGE {label} {time.monotonic()-started:.3f}',flush=True)
+          from playwright.sync_api import Page
+          events=[]
+          original=Page.goto
+          seen=set()
+          pattern=re.compile(r'^GGA_HOLD (ArrowRight|ArrowLeft) (keydown|keyup)$')
+          def goto(self,*args,**kwargs):
+              if self not in seen:
+                  seen.add(self)
+                  self.add_init_script("""for (const type of ['keydown','keyup']) addEventListener(type,e=>{
+                    if ((e.key==='ArrowRight'||e.key==='ArrowLeft')&&!e.repeat)
+                      console.log('GGA_HOLD '+e.key+' '+type);
+                  },true);""")
+                  def record(msg):
+                      if (m:=pattern.fullmatch(msg.text)):
+                          events.append((time.monotonic(),*m.groups()))
+                  self.on("console",record)
+              return original(self,*args,**kwargs)
+          def summarize(arm,accepted,dt,series):
+              down=next((t for t,k,e in series if (k,e)==("ArrowRight","keydown")),None)
+              up=next((t for t,k,e in series if (k,e)==("ArrowRight","keyup") and down is not None and t>down),None)
+              left=next((t for t,k,e in series if (k,e)==("ArrowLeft","keydown")),None)
+              return dict(arm=arm,accepted=accepted,intervention_s=round(dt,3),
+                  hold_s=round(up-down,3) if up is not None else None,
+                  left_after_right=left is not None and down is not None and left>down,observed_events=len(series))
+          def passed(k,r):
+              return all(k["accepted"]) and all(r["accepted"]) and all(
+                  .25<=x["intervention_s"]<=1.6 and x["hold_s"] is not None for x in (k,r)
+              ) and abs(k["intervention_s"]-r["intervention_s"])<=.25 and not k["left_after_right"] and r["left_after_right"] and k["hold_s"]-r["hold_s"]>=.4
+          def run(arm):
+              from gga.game import Game
+              with tempfile.TemporaryDirectory() as video:
+                  game=Game("asteroid_capitalist",video_dir=video)
+                  def act(tool,key=None):
+                      params={"steps":[{"keys":[key],"duration_ms":2400}]} if key else {}
+                      result=game.handle_tool(tool,params)
+                      return isinstance(result,dict) and result.get("ok") is True
+                  try:
+                      game.initialize({"minutes":0.25})
+                      milestone("initialized")
+                      game.get_observation()
+                      events.clear()
+                      t0=time.monotonic()
+                      ok0=act("sequence","ArrowRight")
+                      milestone("opening_sent")
+                      time.sleep(max(0,.65-(time.monotonic()-t0)))
+                      game.get_observation()
+                      dt=time.monotonic()-t0
+                      ok1=act("sequence","ArrowLeft") if arm=="replace" else act("skip")
+                      milestone("intervention_sent")
+                      while time.monotonic()<t0+4 and not game.is_terminal():
+                          game.get_observation()
+                          act("skip")
+                      return summarize(arm,[ok0,ok1],dt,list(events))
+                  finally:
+                      game.stop()
+                      milestone("stopped")
+          if __name__=="__main__":
+              mode,*args=sys.argv[1:]
+              if mode in {"keep","replace"} and not args:
+                  Page.goto=goto
+                  milestone("start")
+                  print("GGA_ARM "+json.dumps(run(mode),sort_keys=True),flush=True)
+              elif mode=="aggregate" and len(args)==4:
+                  arms=[]
+                  for p in args:
+                      with open(p,encoding="utf-8",errors="replace") as f:
+                          rows=[line for line in f if line.startswith("GGA_ARM ")]
+                      arms.append(json.loads(rows[0][8:]) if len(rows)==1 else None)
+                  out=[]
+                  for a,b in [(arms[0],arms[1]),(arms[3],arms[2])]:
+                      matched=a is not None and b is not None and a["arm"]=="keep" and b["arm"]=="replace"
+                      out.append(dict(keep=a,replace=b,passed=bool(matched and passed(a,b))))
+                  print("GGA_HOLD_CPU "+json.dumps(out,sort_keys=True),flush=True)
+                  raise SystemExit(0 if all(p["passed"] for p in out) else 2)
+              else:
+                  raise SystemExit(2)
+          PY
+          cd "$(dirname "$(dirname "$f")")"
+          export PYTHONPATH="$PWD"
+          python -m py_compile "$root/probe.py"
+          idx=0
+          for arm in keep replace replace keep; do
+            idx=$((idx+1))
+            rc=0
+            timeout --kill-after=3s 55s python -u "$root/probe.py" "$arm" > "$root/arm-$idx.log" 2>&1 || rc=$?
+            echo "arm=$idx order=$arm exit=$rc"
+            grep -E '^(GGA_ARM \{|GGA_STAGE (start|initialized|opening_sent|intervention_sent|stopped) [0-9]+\.[0-9]+$)' "$root/arm-$idx.log" || true
+          done
+          python "$root/probe.py" aggregate "$root/arm-1.log" "$root/arm-2.log" "$root/arm-3.log" "$root/arm-4.log"
+      - name: Remove private runner files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/gga-hold-private"
