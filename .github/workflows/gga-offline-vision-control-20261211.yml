@@ -1,0 +1,123 @@
+# Phase 0 locally on MIT original only; not the official Kaggle variant.
+# Hypothesis: visible orange warning plus return-to-center beats stay centered.
+# Same fixed clock, 18 s and 5 unused seeds, paired alternating order.
+# Policy cannot read game state; scoring may read the rendered HUD values.
+# Pass: >=4 positive seed pairs, median >=10 points, <15% avatar misses in each run.
+# One CPU attempt; otherwise retire this exact policy, no Kaggle promotion.
+name: GGA Off Line public original vision versus center
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-offline-vision-control-20261211.yml]
+permissions: {}
+jobs:
+  gameplay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Run public original Off Line vision policy paired test
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga-public-offline"
+          mkdir -p "$root/js"
+          origin="https://raw.githubusercontent.com/gllms/off-line/fa1636eda233cdb0bcd813e065448832477f9a0d"
+          for f in src/index.html src/js/ga.js src/js/plugins.js src/js/script.js; do
+            curl -fsSL --retry 2 "$origin/$f" -o "$root/${f#src/}"
+          done
+          curl -fsSL --retry 2 "$origin/LICENSE" -o "$root/LICENSE"
+          grep -q 'MIT License' "$root/LICENSE"
+          python -m pip install --quiet playwright==1.60.0
+          python -m playwright install --with-deps chromium >/dev/null
+          python -m http.server 8174 --bind 127.0.0.1 --directory "$root" > "$root/server.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" || true; rm -rf "$root"' EXIT
+          for i in 1 2 3 4 5; do if curl -fsS http://127.0.0.1:8174/ >/dev/null; then break; fi; sleep 1; done
+          cat > "$root/test.py" <<'PY'
+          from datetime import datetime, timezone, timedelta
+          import json
+          from playwright.sync_api import sync_playwright
+          origin=datetime(2026,1,1,tzinfo=timezone.utc)
+          vision="""() => {
+           const c=document.querySelector('canvas'), ctx=c.getContext('2d');
+           const pix=ctx.getImageData(150,365,212,118).data;
+           const p=(x,y)=>((y-365)*212+(x-150))*4;
+           const same=(i,r,g,b)=>pix[i]===r&&pix[i+1]===g&&pix[i+2]===b;
+           // Avatar outer/inner bar is 32 px wide, unlike the 16 px pickups.
+           const bounds=[];
+           for(let y=451;y<=477;y+=2){
+             for(let x=165;x<345;){
+               let t=x;
+               while(x<345 && (same(p(x,y),0,0,0)||same(p(x,y),30,144,255)||same(p(x,y),106,90,205)))x++;
+               if(x-t>=26 && x-t<=42)bounds.push((t+x-1)/2);
+               if(x===t)x++;
+             }
+           }
+           bounds.sort((a,b)=>a-b);
+           let cx=bounds.length?bounds[bounds.length>>1]:null, cost=[];
+           for(const lane of [212,256,300]){
+             let danger=0;
+             for(let y=366;y<478;y+=3)for(let x=lane-14;x<=lane+14;x+=3)
+               if(same(p(x,y),255,165,0)) danger+=1+(y>=410?2:0);
+             cost.push(danger);
+           }
+           return [cx,cost];
+          }"""
+          def play(browser,seed,agent):
+              with browser.new_context() as context:
+                  page=context.new_page()
+                  page.clock.install(time=origin)
+                  page.clock.pause_at(origin+timedelta(seconds=1))
+                  page.add_init_script(f"let seed={seed};Math.random=()=>{{seed=(Math.imul(1664525,seed)+1013904223)>>>0;return seed/4294967296;}}")
+                  page.goto("http://127.0.0.1:8174/",wait_until="load")
+                  page.clock.run_for(150)
+                  page.keyboard.press("Space")
+                  page.clock.run_for(100)
+                  def shown():
+                      return page.evaluate("""() => ({
+                        live: !!gameScene.visible,
+                        points:gameScene.visible ? Number(scoreText.content) :
+                          Number(String(startScoreText.content).match(/\\d+$/)?.[0] ?? -1)})""")
+                  first=shown()
+                  assert first['live'] and first['points']>=0
+                  chosen=None
+                  misses=0
+                  moves=0
+                  ticks=0
+                  for t in range(180):
+                      if not shown()["live"]: break
+                      if agent:
+                          x,cost=page.evaluate(vision)
+                          if x is None: misses+=1
+                          goal=256
+                          if cost[1]>=12:
+                              goal=min((212,300),key=lambda v:(cost[0 if v==212 else 2],abs(v-(x if x is not None else 256))))
+                          action=None if x is None or abs(goal-x)<=12 else ('ArrowRight' if goal>x else 'ArrowLeft')
+                          if action:
+                              page.keyboard.down(action)
+                              # One ~16 px pulse and then neutral; never carry a key across decisions.
+                              page.clock.run_for(67)
+                              page.keyboard.up(action)
+                              moves+=1
+                              page.clock.run_for(33)
+                          else: page.clock.run_for(100)
+                      else: page.clock.run_for(100)
+                      ticks+=1
+                  last=shown()
+                  assert last["points"]>=0
+                  return dict(points=last["points"],ticks=ticks,still_alive=last["live"],misses=misses,moves=moves)
+          results=[]
+          with sync_playwright() as p:
+              b=p.chromium.launch()
+              for i,seed in enumerate((131,173,227,281,347)):
+                  arm_list=(False,True) if i%2==0 else (True,False)
+                  by={arm:play(b,seed,arm) for arm in arm_list}
+                  aa,bb=by[False],by[True]
+                  row=dict(seed=seed,hold_center=aa,vision=bb,delta=bb["points"]-aa["points"])
+                  print("GGA_VISION_PAIR "+json.dumps(row),flush=True)
+                  results.append(row)
+              b.close()
+          ds=sorted(r["delta"] for r in results)
+          ok=sum(d>0 for d in ds)>=4 and ds[2]>=10 and all(r["vision"]["misses"]<.15*r["vision"]["ticks"] for r in results)
+          print("GGA_VISION_GATE "+json.dumps(dict(passed=ok,median=ds[2],rescue=sum(d>0 for d in ds),regress=sum(d<0 for d in ds),ties=sum(d==0 for d in ds))),flush=True)
+          PY
+          timeout 150s python -u "$root/test.py"
