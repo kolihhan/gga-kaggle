@@ -1,0 +1,101 @@
+# One 15-second documented practice episode. Require three agreeing label readings
+# across two OCR layouts before retaining a visible reading. Stop after one attempt.
+name: GGA CaveBots visible HUD CPU
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-cavebots-hud-cpu.yml]
+
+permissions: {}
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install runner dependencies
+        run: |
+          python -m pip install --quiet kaggle==2.2.5 playwright==1.60.0 pillow
+          python -m playwright install --with-deps chromium
+          command -v tesseract >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr)
+      - name: Download official files without publishing them
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga-private"
+          mkdir -m 700 "$root" "$root/config" "$root/unpacked"
+          export KAGGLE_CONFIG_DIR="$root/config"
+          test -n "$KAGGLE_API_TOKEN"
+          if ! kaggle competitions download -c generalist-gaming-agent -p "$root" >"$root/download.log" 2>&1; then
+            echo 'Official bundle download failed.'
+            exit 1
+          fi
+          if ! python -m zipfile -e "$root/generalist-gaming-agent.zip" "$root/unpacked" >"$root/extract.log" 2>&1; then
+            echo 'Official bundle extraction failed.'
+            exit 1
+          fi
+      - name: Read documented observation pixels only
+        env:
+          GGA_HEADLESS: '1'
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga-private"
+          game_py="$(find "$root/unpacked" -path '*/gga/game.py' -print -quit)"
+          test -n "$game_py"
+          export GGA_HUD_DIR="$root"
+          cat > "$root/policy.py" <<'PYCODE'
+          import os
+          from pathlib import Path
+          from gga.protocol import Action
+
+          class Agent:
+              def __init__(self):
+                  self.index = 0
+
+              def step(self, obs, tools):
+                  self.index += 1
+                  if self.index in (5, 20, 35, 50, 65) and isinstance(obs.image, bytes):
+                      (Path(os.environ["GGA_HUD_DIR"]) / f"{self.index:03}.jpg").write_bytes(obs.image)
+                  return Action("skip", {})
+          PYCODE
+          cd "$(dirname "$(dirname "$game_py")")"
+          rc=0
+          start=$SECONDS
+          timeout --kill-after=3s 55s python -m gga.game --game cavebots --agent "$root/policy.py" --minutes 0.25 >"$root/practice.log" 2>&1 || rc=$?
+          echo "episode_exit=$rc episode_seconds=$((SECONDS-start))"
+          python - "$root" <<'PYCODE'
+          import collections
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          images = sorted(pathlib.Path(sys.argv[1]).glob("*.jpg"))
+          pattern = re.compile(r"\b(score|points|kills)\s*[:=]?\s*(\d{1,6})\b", re.I)
+          readings = collections.defaultdict(list)
+          disagreements = 0
+          for image in images:
+              views = []
+              for layout in ("6", "11"):
+                  result = subprocess.run(
+                      ["tesseract", str(image), "stdout", "--psm", layout],
+                      capture_output=True, text=True, timeout=5, check=True,
+                  )
+                  views.append({(k.lower(), int(v)) for k, v in pattern.findall(result.stdout)})
+              disagreements += views[0] != views[1]
+              if len(views[0]) == 1 and views[0] == views[1]:
+                  label, value = next(iter(views[0]))
+                  readings[label].append(value)
+          qualifying = [values for values in readings.values() if len(values) >= 3]
+          print(f"frames={len(images)} disagreements={disagreements} qualifying_series={len(qualifying)}")
+          if len(qualifying) == 1:
+              print(f"agreed_visible_readings={qualifying[0]}")
+          PYCODE
+          exit "$rc"
+      - name: Remove transient competition files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/gga-private"
