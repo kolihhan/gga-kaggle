@@ -1,0 +1,10 @@
+{"seed": 131, "tracking": false, "wall_s": 2.414, "points": 50, "ticks": 107, "still_alive": false, "misses": 0, "moves": 18, "inferred": 0}
+{"seed": 131, "tracking": true, "wall_s": 1.959, "points": 108, "ticks": 180, "still_alive": true, "misses": 0, "moves": 6, "inferred": 0}
+{"seed": 173, "tracking": true, "wall_s": 2.582, "points": 108, "ticks": 180, "still_alive": true, "misses": 0, "moves": 10, "inferred": 0}
+{"seed": 173, "tracking": false, "wall_s": 2.568, "points": 60, "ticks": 132, "still_alive": false, "misses": 0, "moves": 26, "inferred": 0}
+{"seed": 227, "tracking": false, "wall_s": 2.459, "points": 79, "ticks": 150, "still_alive": false, "misses": 0, "moves": 21, "inferred": 0}
+{"seed": 227, "tracking": true, "wall_s": 2.015, "points": 75, "ticks": 125, "still_alive": false, "misses": 0, "moves": 11, "inferred": 0}
+{"seed": 281, "tracking": true, "wall_s": 1.247, "points": 33, "ticks": 55, "still_alive": false, "misses": 0, "moves": 8, "inferred": 0}
+{"seed": 281, "tracking": false, "wall_s": 2.362, "points": 74, "ticks": 140, "still_alive": false, "misses": 0, "moves": 18, "inferred": 0}
+{"seed": 347, "tracking": false, "wall_s": 0.861, "points": 11, "ticks": 29, "still_alive": false, "misses": 0, "moves": 6, "inferred": 0}
+{"seed": 347, "tracking": true, "wall_s": 0.773, "points": 16, "ticks": 27, "still_alive": false, "misses": 0, "moves": 4, "inferred": 0}
