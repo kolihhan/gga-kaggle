@@ -8,6 +8,7 @@ frozen = subprocess.check_output(
 
 HOOK = """() => {
   const trace = {inputs:[], updates:[]};
+  const game = window.__breakoutGame;
   const runner = game.runner;
   const update = runner.update;
   const state = () => [game.ball.x,game.ball.y,game.ball.dx,game.ball.dy,
