@@ -1,0 +1,171 @@
+# Hypothesis: the 4s wall-clock window censored 2400ms of simulated held input.
+# One official public Asteroid CPU run. Advance 18 equal skip windows, then
+# an opposite-key positive control only if Right-up was not observed. Natural
+# release must be captured before that control; ACK alone does not pass.
+name: GGA Phase 0 official natural release CPU
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-official-natural-release-cpu-20261211.yml]
+permissions: {}
+jobs:
+  hold-pair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Prepare standard CPU runner
+        run: |
+          python -m pip install --quiet kaggle==2.2.5 playwright==1.60.0 pillow
+          python -m playwright install --with-deps chromium >/dev/null
+      - name: Read official Kaggle practice package into runner only
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga-hold-private"
+          mkdir -m 700 "$root" "$root/config" "$root/unpacked"
+          export KAGGLE_CONFIG_DIR="$root/config"
+          test -n "$KAGGLE_API_TOKEN"
+          kaggle competitions download -c generalist-gaming-agent -p "$root" > "$root/access.log" 2>&1 || { echo 'Official package unavailable'; exit 1; }
+          python -m zipfile -e "$root/generalist-gaming-agent.zip" "$root/unpacked" > "$root/unpack.log" 2>&1
+      - name: Test paired actions on official public local Asteroid only
+        env:
+          GGA_HEADLESS: '1'
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga-hold-private"
+          f="$(find "$root/unpacked" -path '*/gga/game.py' -print -quit)"
+          test -n "$f"
+          cat > "$root/probe.py" <<'PY'
+          import json,re,sys,tempfile,time
+          started=time.monotonic()
+          def milestone(label):
+              print(f'GGA_STAGE {label} {time.monotonic()-started:.3f}',flush=True)
+          import ast,inspect
+          from pathlib import Path
+          from playwright._impl._input import Keyboard
+          from playwright._impl._cdp_session import CDPSession
+          events=[]
+          allowed={"ArrowRight","ArrowLeft"}
+          def wraps_keyboard(kind, original):
+              async def observed(self,key,*args,**kwargs):
+                  ret=await original(self,key,*args,**kwargs)
+                  if key in allowed:
+                      events.append((time.monotonic(),key,kind,"playwright_keyboard"))
+                  return ret
+              return observed
+          def install(found):
+              for method,kind in ((("down","keydown"),("up","keyup")) if found["keyboard_calls"] else ()):
+                  orig=getattr(Keyboard,method)
+                  if not inspect.iscoroutinefunction(orig):
+                      raise RuntimeError("Unexpected Playwright keyboard API")
+                  setattr(Keyboard,method,wraps_keyboard(kind,orig))
+              if not found["dispatch_literals"]:
+                  return
+              orig=CDPSession.send
+              async def send(self,method,params=None,*args,**kwargs):
+                  ret=await orig(self,method,params,*args,**kwargs)
+                  if method=="Input.dispatchKeyEvent" and isinstance(params,dict):
+                      key=params.get("key") or params.get("code")
+                      kind={"rawKeyDown":"keydown","keyDown":"keydown","keyUp":"keyup"}.get(params.get("type"))
+                      if key in allowed and kind:
+                          events.append((time.monotonic(),key,kind,"cdp_dispatch"))
+                  return ret
+              CDPSession.send=send
+          def inspect_source():
+              counts=dict(python_files=0,playwright_imports=0,keyboard_calls=0,dispatch_literals=0)
+              for f in Path("gga").rglob("*.py"):
+                  try:
+                      t=ast.parse(f.read_text(encoding="utf-8"))
+                  except (UnicodeError,SyntaxError):
+                      continue
+                  counts["python_files"]+=1
+                  for n in ast.walk(t):
+                      if isinstance(n,ast.ImportFrom) and (n.module or "").startswith("playwright"):
+                          counts["playwright_imports"]+=1
+                      if isinstance(n,ast.Attribute) and n.attr=="keyboard":
+                          counts["keyboard_calls"]+=1
+                      if isinstance(n,ast.Constant) and n.value in ("Input.dispatchKeyEvent","keyboardDown","keyboardUp"):
+                          counts["dispatch_literals"]+=1
+              return counts
+          def summarize(arm,accepted,dt,series):
+              down=next((t for t,k,e,_ in series if (k,e)==("ArrowRight","keydown")),None)
+              up=next((t for t,k,e,_ in series if (k,e)==("ArrowRight","keyup") and down is not None and t>down),None)
+              left=next((t for t,k,e,_ in series if (k,e)==("ArrowLeft","keydown")),None)
+              return dict(arm=arm,accepted=accepted,intervention_s=round(dt,3),
+                  hold_s=round(up-down,3) if up is not None else None,
+                  left_after_right=left is not None and down is not None and left>down,observed_events=len(series),sources=sorted({s for _,_,_,s in series}),
+                  pattern=[(k,e) for _,k,e,_ in series[:12]])
+          def run(arm):
+              from gga.game import Game
+              with tempfile.TemporaryDirectory() as video:
+                  game=Game("asteroid_capitalist",video_dir=video)
+                  def act(tool,key=None):
+                      params={"steps":[{"keys":[key],"duration_ms":2400}]} if key else {}
+                      result=game.handle_tool(tool,params)
+                      return isinstance(result,dict) and result.get("ok") is True
+                  try:
+                      game.initialize({"minutes":0.25})
+                      milestone("initialized")
+                      game.get_observation()
+                      events.clear()
+                      t0=time.monotonic()
+                      ok0=act("sequence","ArrowRight")
+                      milestone("opening_sent")
+                      time.sleep(max(0,.65-(time.monotonic()-t0)))
+                      game.get_observation()
+                      dt=time.monotonic()-t0
+                      ok1=act("sequence","ArrowLeft") if arm=="replace" else act("skip")
+                      milestone("intervention_sent")
+                      ticks=0
+                      for _ in range(18):
+                          if game.is_terminal():
+                              break
+                          game.get_observation()
+                          if not act("skip"):
+                              break
+                          ticks+=1
+                      natural=summarize(arm,[ok0,ok1],dt,list(events))
+                      natural["extra_skip_ticks"]=ticks
+                      natural["elapsed_s"]=round(time.monotonic()-t0,3)
+                      natural["terminal"]=game.is_terminal()
+                      natural["positive_control"]=None
+                      if natural["hold_s"] is None and not natural["terminal"]:
+                          game.get_observation()
+                          ack=act("sequence","ArrowLeft")
+                          native=summarize("sentinel",[ack],dt,list(events))
+                          natural["positive_control"]=native
+                      return natural
+                  finally:
+                      game.stop()
+                      milestone("stopped")
+          if __name__=="__main__":
+              mode,*args=sys.argv[1:]
+              if mode in {"keep","replace"} and len(args)==1:
+                  with open(args[0],encoding="utf-8") as f:
+                      found=json.load(f)
+                  if not (found["keyboard_calls"] or found["dispatch_literals"]):
+                      raise SystemExit(3)
+                  install(found)
+                  milestone("start")
+                  print("GGA_ARM "+json.dumps(run(mode),sort_keys=True),flush=True)
+              elif mode=="inspect" and not args:
+                  print(json.dumps(inspect_source(),sort_keys=True),flush=True)
+              else:
+                  raise SystemExit(2)
+          PY
+          cd "$(dirname "$(dirname "$f")")"
+          export PYTHONPATH="$PWD"
+          python -m py_compile "$root/probe.py"
+          python "$root/probe.py" inspect > "$root/source.json"
+          printf "GGA_SOURCE "
+          cat "$root/source.json"
+          python -c 'import json,sys; a=json.load(open(sys.argv[1])); sys.exit(0 if a["keyboard_calls"] or a["dispatch_literals"] else 3)' "$root/source.json"
+          rc=0
+          timeout --kill-after=3s 60s python -u "$root/probe.py" keep "$root/source.json" > "$root/natural.log" 2>&1 || rc=$?
+          grep -E '^(GGA_ARM \{|GGA_STAGE (start|initialized|opening_sent|intervention_sent|stopped) [0-9]+\.[0-9]+$)' "$root/natural.log" || true
+          echo "natural_exit=$rc"
+          exit "$rc"
+      - name: Remove private runner files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/gga-hold-private"
