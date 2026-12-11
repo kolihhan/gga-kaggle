@@ -1,0 +1,81 @@
+# Abandoned official OCR hooks. Public original Off Line (MIT, gllms),
+# not a Kaggle score. Hypothesis: neutral after the same 650ms right pulse
+# improves rendered points vs keeping Right held for a fixed 6s.
+# Three fixed RNG seeds, duplicate paired order; require exact replica
+# outcomes and >=2/3 positive paired score changes without earlier death.
+name: GGA Off Line public original gameplay outcome
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-offline-upstream-visible-score-20261211.yml]
+permissions: {}
+jobs:
+  gameplay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Run public original Off Line fixed-clock paired test
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga-public-offline"
+          mkdir -p "$root/js"
+          origin="https://raw.githubusercontent.com/gllms/off-line/fa1636eda233cdb0bcd813e065448832477f9a0d"
+          for f in src/index.html src/js/ga.js src/js/plugins.js src/js/script.js; do
+            curl -fsSL --retry 2 "$origin/$f" -o "$root/${f#src/}"
+          done
+          curl -fsSL --retry 2 "$origin/LICENSE" -o "$root/LICENSE"
+          grep -q 'MIT License' "$root/LICENSE"
+          python -m pip install --quiet playwright==1.60.0
+          python -m playwright install --with-deps chromium >/dev/null
+          python -m http.server 8174 --bind 127.0.0.1 --directory "$root" > "$root/server.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" || true; rm -rf "$root"' EXIT
+          for i in 1 2 3 4 5; do if curl -fsS http://127.0.0.1:8174/ >/dev/null; then break; fi; sleep 1; done
+          cat > "$root/test.py" <<'PY'
+          from datetime import datetime, timezone, timedelta
+          import json
+          from playwright.sync_api import sync_playwright
+          origin = datetime(2026, 1, 1, tzinfo=timezone.utc)
+          start = origin + timedelta(seconds=1)
+          def play(browser,seed,release):
+              with browser.new_context() as context:
+                  page=context.new_page()
+                  page.clock.install(time=origin)
+                  page.clock.pause_at(start)
+                  page.add_init_script(f"let ggaSeed={seed}; Math.random=()=>{{ggaSeed=(Math.imul(1664525,ggaSeed)+1013904223)>>>0; return ggaSeed/4294967296;}}")
+                  page.goto("http://127.0.0.1:8174/",wait_until="load")
+                  page.clock.run_for(150)
+                  page.keyboard.press("Space")
+                  page.clock.run_for(100)
+                  def shown():
+                      return page.evaluate("""() => ({
+                           live: !!gameScene.visible,
+                           points: gameScene.visible ? Number(scoreText.content) :
+                             Number(String(startScoreText.content).match(/\d+$/)?.[0] ?? -1)})""")
+                  first=shown()
+                  assert first['live'] and first['points'] >= 0
+                  page.keyboard.down("ArrowRight")
+                  page.clock.run_for(650)
+                  at=shown()
+                  if release:
+                      page.keyboard.up("ArrowRight")
+                  samples=[]
+                  for _ in range(12):
+                      page.clock.run_for(450)
+                      samples.append(shown())
+                  end=samples[-1]
+                  assert all(x['points']>=0 for x in samples)
+                  return dict(first=first,at=at,final=end["points"],live_ticks=sum(x["live"] for x in samples))
+          outcomes=[]
+          with sync_playwright() as p:
+              browser=p.chromium.launch()
+              for seed in (17,41,79):
+                  k,r,r2,k2=(play(browser,seed,ab) for ab in (False,True,True,False))
+                  matched=k==k2 and r==r2 and k["first"]==r["first"] and k["at"]==r["at"]
+                  outcomes.append(dict(seed=seed,matched=matched,keep=k,release=r,delta=r["final"]-k["final"],live_delta=r["live_ticks"]-k["live_ticks"]))
+                  print("GGA_UPSTREAM_PAIR "+json.dumps(outcomes[-1]),flush=True)
+              browser.close()
+          ok=all(x["matched"] for x in outcomes) and sum(x["delta"]>0 for x in outcomes)>=2 and all(x["live_delta"]>=0 for x in outcomes)
+          print("GGA_UPSTREAM_GATE "+json.dumps({"passed":ok,"n_pairs":len(outcomes)}),flush=True)
+          PY
+          timeout 110s python -u "$root/test.py"
