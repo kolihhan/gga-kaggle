@@ -1,0 +1,132 @@
+# One 12-second official CPU trajectory per sample, seed 0.
+# Validate real multiframe input, increasing timestamps and last frame equal
+# to current image before any shadow computation. Keep if each game has >=99%
+# exact A/B actions, exact A/live replay, no new skips/errors/timeouts and >=25%
+# JPEG-byte reduction in frames. Also report the retained obs.image bytes.
+# No re-encoding, change to obs.history, or live application of B.
+name: GGA V21 latest-frame-only shadow
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-v21-latest-frame.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install runner dependencies
+        run: |
+          python -m pip install --quiet kaggle==2.2.5 playwright==1.60.0 pillow numpy
+          python -m playwright install --with-deps chromium
+      - name: Download official files without publishing them
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga-private"
+          mkdir -m 700 "$root" "$root/config" "$root/unpacked"
+          export KAGGLE_CONFIG_DIR="$root/config"
+          test -n "$KAGGLE_API_TOKEN"
+          if ! kaggle competitions download -c generalist-gaming-agent -p "$root" >"$root/download.log" 2>&1; then
+            echo 'Official bundle download failed.'
+            exit 1
+          fi
+          if ! python -m zipfile -e "$root/generalist-gaming-agent.zip" "$root/unpacked" >"$root/extract.log" 2>&1; then
+            echo 'Official bundle extraction failed.'
+            exit 1
+          fi
+      - name: Measure V21 sample solver callbacks, no model
+        env:
+          GGA_HEADLESS: '1'
+          GGA_SEED: '0'
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga-private"
+          cp -r "$GITHUB_WORKSPACE/baselines/v21_sample_solver/solvers" "$root/solvers"
+          cat > "$root/policy.py" <<'PYCODE'
+          import os, pickle
+          from solvers.dispatch import Agent as Dispatch
+
+          class Agent:
+              def __init__(self):
+                  self.agent = Dispatch()
+
+              def step(self, obs, tools):
+                  action = self.agent.step(obs, tools)
+                  with open(os.environ["GGA_TRACE"], "ab") as out:
+                      pickle.dump((obs, tools, action, type(self.agent.solver).__module__), out)
+                  return action
+          PYCODE
+          cat > "$root/replay.py" <<'PYCODE'
+          import copy, json, os, pickle, sys
+          from collections import Counter
+          from solvers.dispatch import Agent
+
+          game=sys.argv[1]
+          def records():
+              with open(os.environ["GGA_TRACE"],"rb") as trace:
+                  while True:
+                      try:
+                          yield pickle.load(trace)
+                      except EOFError:
+                          return
+
+          counts=Counter()
+          for obs,tools,live,module in records():
+              frames=obs.frames or []
+              counts["rows"]+=1
+              counts["multi"]+=len(frames)>1
+              counts["unordered"]+=any(t1>=t2 for (t1,_),(t2,_) in zip(frames,frames[1:]))
+              counts["last_differs"]+=bool(frames and frames[-1][1]!=obs.image)
+              counts["frame_bytes_a"]+=sum(len(jpeg) for _,jpeg in frames)
+              counts["frame_bytes_b"]+=len(frames[-1][1]) if frames else 0
+              counts["current_bytes"]+=len(obs.image)
+              counts["wrong_solver"]+=module!="solvers."+game
+          print("GGA_LAST_PREFLIGHT "+json.dumps(dict(game=game,**counts)),flush=True)
+          if counts["multi"]<30 or any(counts[key] for key in ("unordered","last_differs","wrong_solver")):
+              raise SystemExit(3)
+
+          agents=[Agent(),Agent()]
+          for obs,tools,live,module in records():
+              shadow=copy.copy(obs)
+              if obs.frames:
+                  object.__setattr__(shadow,"frames",obs.frames[-1:])
+              a,b=(agent.step(view,tools) for agent,view in zip(agents,(obs,shadow)))
+              assert shadow.image == obs.image
+              counts["a_mismatch"]+=(a.tool,a.params)!=(live.tool,live.params)
+              counts["b_mismatch"]+=(a.tool,a.params)!=(b.tool,b.params)
+              counts["new_skip"]+=a.tool!="skip" and b.tool=="skip"
+          print("GGA_LAST "+json.dumps(dict(game=game,**counts)),flush=True)
+          PYCODE
+          game_py="$(find "$root/unpacked" -path '*/gga/game.py' -print -quit)"
+          test -n "$game_py"
+          cd "$(dirname "$(dirname "$game_py")")"
+          export PYTHONPATH="$root:$PWD"
+          for game in asteroid_capitalist blarglike cavebots off_line; do
+            export GGA_TRACE="$root/$game.trace"
+            start=$SECONDS
+            live=0
+            replay=0
+            timeout --kill-after=3s 60s python -m gga.game --game "$game" --agent "$root/policy.py" --minutes 0.2 >"$root/$game.live" 2>&1 || live=$?
+            if [[ -s "$GGA_TRACE" ]]; then
+              timeout 45s python "$root/replay.py" "$game" >"$root/$game.replay" 2>&1 || replay=$?
+              grep -E '^GGA_LAST(_PREFLIGHT)? \{' "$root/$game.replay" || true
+            fi
+            live_errors=$(grep -Ec 'solver step failed|Traceback|failed to load' "$root/$game.live" || true)
+            replay_errors=0
+            if [[ -f "$root/$game.replay" ]]; then replay_errors=$(grep -Ec 'solver step failed|Traceback|failed to load' "$root/$game.replay" || true); fi
+            echo "GGA_LAST_STATUS game=$game live=$live replay=$replay wall_s=$((SECONDS-start)) live_errors=$live_errors replay_errors=$replay_errors"
+          done
+      - name: Remove transient competition files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/gga-private"
