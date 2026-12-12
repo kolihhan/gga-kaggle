@@ -1,0 +1,149 @@
+# One 12-second seed-0 official trajectory per sample. Replay two persistent
+# V21 solvers on matched callbacks. B BOX half-resolution then BILINEAR restore,
+# same dimensions, PNG to avoid a second lossy codec. Keep >=99% exact actions per
+# game, >=25% sampled pixels removed, exact A/live, no new skips/errors/timeouts.
+# B is never applied, so official action validity/score is unmeasured.
+name: GGA V21 four-game half-resolution replay
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-v21-half-resolution.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install runner dependencies
+        run: |
+          python -m pip install --quiet kaggle==2.2.5 playwright==1.60.0 pillow numpy
+          python -m playwright install --with-deps chromium
+      - name: Download official files without publishing them
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga-private"
+          mkdir -m 700 "$root" "$root/config" "$root/unpacked"
+          export KAGGLE_CONFIG_DIR="$root/config"
+          test -n "$KAGGLE_API_TOKEN"
+          if ! kaggle competitions download -c generalist-gaming-agent -p "$root" >"$root/download.log" 2>&1; then
+            echo 'Official bundle download failed.'
+            exit 1
+          fi
+          if ! python -m zipfile -e "$root/generalist-gaming-agent.zip" "$root/unpacked" >"$root/extract.log" 2>&1; then
+            echo 'Official bundle extraction failed.'
+            exit 1
+          fi
+      - name: Measure V21 sample solver callbacks, no model
+        env:
+          GGA_HEADLESS: '1'
+          GGA_SEED: '0'
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga-private"
+          cp -r "$GITHUB_WORKSPACE/baselines/v21_sample_solver/solvers" "$root/solvers"
+          cat > "$root/policy.py" <<'PYCODE'
+          import os, pickle
+          from solvers.dispatch import Agent as Dispatch
+
+          class Agent:
+              def __init__(self):
+                  self.agent = Dispatch()
+
+              def step(self, obs, tools):
+                  action = self.agent.step(obs, tools)
+                  with open(os.environ["GGA_TRACE"], "ab") as out:
+                      pickle.dump((obs, tools, action, type(self.agent.solver).__module__), out)
+                  return action
+          PYCODE
+          cat > "$root/replay.py" <<'PYCODE'
+          import copy, io, json, os, pickle, statistics, sys, time
+          from collections import Counter
+          from functools import lru_cache
+          from PIL import Image
+          from solvers.dispatch import Agent
+
+          @lru_cache(maxsize=32)
+          def transform(jpeg):
+              with Image.open(io.BytesIO(jpeg)) as source:
+                  w,h=source.size
+                  size=(max(1,w//2),max(1,h//2))
+                  reduced=source.convert("RGB").resize(size,Image.Resampling.BOX)
+                  restored=reduced.resize((w,h),Image.Resampling.BILINEAR)
+                  out=io.BytesIO()
+                  restored.save(out,format="PNG",compress_level=1)
+              return out.getvalue(),w*h,size[0]*size[1]
+
+          def shadow_view(obs,counts):
+              def convert(jpeg):
+                  png,before,after=transform(jpeg)
+                  counts["original_pixels"]+=before
+                  counts["reduced_pixels"]+=after
+                  return png
+              view=copy.copy(obs)
+              object.__setattr__(view,"image",convert(obs.image))
+              for key in ("frames","history"):
+                  old=getattr(obs,key)
+                  if old:
+                      object.__setattr__(view,key,type(old)((t,convert(jpeg)) for t,jpeg in old))
+              return view
+
+          def signature(action):
+              return action.tool, action.params
+
+          a,b=Agent(),Agent()
+          counts=Counter()
+          prep_ms=[]
+          with open(os.environ["GGA_TRACE"],"rb") as trace:
+              while True:
+                  try:
+                      obs,tools,live,module=pickle.load(trace)
+                  except EOFError:
+                      break
+                  natural=a.step(obs,tools)
+                  start=time.perf_counter()
+                  shadow=shadow_view(obs,counts)
+                  prep_ms.append(1000*(time.perf_counter()-start))
+                  reduced=b.step(shadow,tools)
+                  counts["rows"]+=1
+                  counts["a_mismatch"]+=signature(natural)!=signature(live)
+                  counts["b_mismatch"]+=signature(natural)!=signature(reduced)
+                  counts["new_skip"]+=natural.tool!="skip" and reduced.tool=="skip"
+                  counts["wrong_solver"]+=any(
+                      name!="solvers."+sys.argv[1] for name in
+                      (module,type(a.solver).__module__,type(b.solver).__module__))
+          print("GGA_RESOLUTION "+json.dumps(dict(game=sys.argv[1],**counts,
+              prep_median_ms=statistics.median(prep_ms) if prep_ms else None)))
+          PYCODE
+          game_py="$(find "$root/unpacked" -path '*/gga/game.py' -print -quit)"
+          test -n "$game_py"
+          cd "$(dirname "$(dirname "$game_py")")"
+          export PYTHONPATH="$root:$PWD"
+          for game in asteroid_capitalist blarglike cavebots off_line; do
+            export GGA_TRACE="$root/$game.trace"
+            start=$SECONDS
+            live=0
+            replay=0
+            timeout --kill-after=3s 60s python -m gga.game --game "$game" --agent "$root/policy.py" --minutes 0.2 >"$root/$game.live" 2>&1 || live=$?
+            if [[ -s "$GGA_TRACE" ]]; then
+              timeout 100s python "$root/replay.py" "$game" >"$root/$game.replay" 2>&1 || replay=$?
+              grep '^GGA_RESOLUTION {' "$root/$game.replay" || true
+            fi
+            live_errors=$(grep -Ec 'solver step failed|Traceback|failed to load' "$root/$game.live" || true)
+            replay_errors=0
+            if [[ -f "$root/$game.replay" ]]; then replay_errors=$(grep -Ec 'solver step failed|Traceback|failed to load' "$root/$game.replay" || true); fi
+            echo "GGA_RESOLUTION_STATUS game=$game live=$live replay=$replay wall_s=$((SECONDS-start)) live_errors=$live_errors replay_errors=$replay_errors"
+          done
+      - name: Remove transient competition files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/gga-private"
