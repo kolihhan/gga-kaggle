@@ -1,0 +1,165 @@
+# Exploratory: two complete A sets, then one B set only if both A sets are valid
+# and receipt lag varies. Same seed 0, 12 s, native V21 solvers. B only sleeps.
+# Retain if median game-level receipt variance falls by more than A/A drift,
+# with no new timeouts, rejected actions or unresolved receipts.
+name: GGA V21 live four-game pacing
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-v21-live-pacing.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install runner dependencies
+        run: |
+          python -m pip install --quiet kaggle==2.2.5 playwright==1.60.0 pillow numpy
+          python -m playwright install --with-deps chromium
+      - name: Download official files without publishing them
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga-private"
+          mkdir -m 700 "$root" "$root/config" "$root/unpacked"
+          export KAGGLE_CONFIG_DIR="$root/config"
+          test -n "$KAGGLE_API_TOKEN"
+          if ! kaggle competitions download -c generalist-gaming-agent -p "$root" >"$root/download.log" 2>&1; then
+            echo 'Official bundle download failed.'
+            exit 1
+          fi
+          if ! python -m zipfile -e "$root/generalist-gaming-agent.zip" "$root/unpacked" >"$root/extract.log" 2>&1; then
+            echo 'Official bundle extraction failed.'
+            exit 1
+          fi
+      - name: Measure V21 sample solver callbacks, no model
+        env:
+          GGA_HEADLESS: '1'
+          GGA_SEED: '0'
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga-private"
+          cp -r "$GITHUB_WORKSPACE/baselines/v21_sample_solver/solvers" "$root/solvers"
+          cat > "$root/policy.py" <<'PYCODE'
+          import json, os, time
+          from solvers.dispatch import Agent as Dispatch
+
+          class Agent:
+              def __init__(self):
+                  self.agent = Dispatch()
+                  self.previous = None
+
+              def step(self, obs, tools):
+                  start = time.perf_counter()
+                  receipt = obs.last_action or {}
+                  action = self.agent.step(obs, tools)
+                  computed = time.perf_counter() - start
+                  floor = float(os.environ["GGA_REPLY_FLOOR"])
+                  if floor > computed:
+                      time.sleep(floor-computed)
+                  service = time.perf_counter()-start
+                  with open(os.environ["GGA_TIMINGS"], "a", encoding="ascii") as out:
+                      out.write(json.dumps([self.previous, receipt.get("tool"),
+                          receipt.get("ok"), receipt.get("frame"), bool(receipt.get("dropped")),
+                          computed, service, action.tool, type(self.agent.solver).__module__])+"\n")
+                  self.previous = [obs.frame, action.tool]
+                  return action
+          PYCODE
+          cat > "$root/measure.py" <<'PYCODE'
+          import json, os, pathlib, statistics, sys
+          game, arm, rc, wall, log = sys.argv[1:]
+          path=pathlib.Path(os.environ["GGA_TIMINGS"])
+          rows=[json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+          raw=pathlib.Path(log).read_text(errors="replace")
+          errors=sum(raw.count(s) for s in ("solver step failed","Traceback","failed to load"))
+          lag=[]
+          lost=unknown=active=0
+          for old, tool, ok, frame, dropped, *_ in rows:
+              if not old or old[1]=="skip":
+                  continue
+              active+=1
+              if tool!=old[1] or ok is None:
+                  unknown+=1
+              elif not ok or dropped:
+                  lost+=1
+              elif type(frame) is int and type(old[0]) is int and frame>=old[0]:
+                  lag.append(frame-old[0])
+              else:
+                  unknown+=1
+          result=dict(game=game,arm=arm,exit=int(rc),wall_s=int(wall),callbacks=len(rows),
+                      errors=errors,matched_receipts=len(lag),rejected=lost,unknown=unknown,
+                      final_censored=int(bool(rows) and rows[-1][7]!="skip"),eligible=active,
+                      solver_ok=bool(rows) and all(row[8]=="solvers."+game for row in rows))
+          if rows:
+              result["median_compute_ms"]=1000*statistics.median(row[5] for row in rows)
+              result["median_service_ms"]=1000*statistics.median(row[6] for row in rows)
+          if lag:
+              result["median_lag_frames"]=statistics.median(lag)
+              result["variance_frames2"]=statistics.pvariance(lag)
+          print("GGA_LIVE "+json.dumps(result),flush=True)
+          with open(pathlib.Path(log).parent/"summary.jsonl","a") as out:
+              out.write(json.dumps(result)+"\n")
+          PYCODE
+          cat > "$root/gate.py" <<'PYCODE'
+          import json, statistics, sys
+          from pathlib import Path
+          path=sys.argv[1]
+          rows=[json.loads(s) for s in Path(path).read_text().splitlines()]
+          valid=lambda row: row["exit"]==0 and not row["errors"] and row["solver_ok"] and row["matched_receipts"]>=3
+          by={(r["arm"],r["game"]):r for r in rows}
+          games=[r["game"] for r in rows if r["arm"]=="A1"]
+          if len(rows)==8:
+              keep=all(map(valid,rows)) and any(r["variance_frames2"]>0 for r in rows)
+              print("GGA_GATE "+json.dumps({"start_b":keep}),flush=True)
+              sys.exit(0 if keep else 1)
+          if not all(map(valid,rows)):
+              print("GGA_DECISION STOP invalid or insufficient receipts")
+              sys.exit()
+          drift=[]
+          reduction=[]
+          losses_ok=True
+          for game in games:
+              a1,a2,b=(by[(arm,game)] for arm in ("A1","A2","B"))
+              v1,v2=a1["variance_frames2"],a2["variance_frames2"]
+              drift.append(abs(v1-v2))
+              reduction.append((v1+v2)/2-b["variance_frames2"])
+              for key in ("rejected","unknown"):
+                  losses_ok &= b[key]/b["eligible"]<=max(a[key]/a["eligible"] for a in (a1,a2))
+          noise=statistics.median(drift)
+          gain=statistics.median(reduction)
+          print("GGA_DECISION "+json.dumps(dict(keep=losses_ok and gain>noise,
+                aa_drift_frames2=noise,variance_reduction_frames2=gain,delivery_ok=losses_ok)))
+          PYCODE
+          game_py="$(find "$root/unpacked" -path '*/gga/game.py' -print -quit)"
+          test -n "$game_py"
+          cd "$(dirname "$(dirname "$game_py")")"
+          export PYTHONPATH="$root:$PWD"
+          for arm in A1 A2 B; do
+            export GGA_REPLY_FLOOR=0
+            if [[ "$arm" == B ]]; then
+              python "$root/gate.py" "$root/summary.jsonl" || exit 0
+              export GGA_REPLY_FLOOR=0.05
+            fi
+            for game in asteroid_capitalist blarglike cavebots off_line; do
+              export GGA_TIMINGS="$root/$arm-$game.jsonl"
+              start=$SECONDS
+              rc=0
+              timeout --kill-after=3s 55s python -m gga.game --game "$game" --agent "$root/policy.py" --minutes 0.2 >"$root/$arm-$game.log" 2>&1 || rc=$?
+              python "$root/measure.py" "$game" "$arm" "$rc" "$((SECONDS-start))" "$root/$arm-$game.log"
+            done
+          done
+          python "$root/gate.py" "$root/summary.jsonl"
+      - name: Remove transient competition files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/gga-private"
