@@ -10,7 +10,8 @@ on:
     branches: [research/gga-kaggle-access-20261209]
     paths: [.github/workflows/gga-v21-timing-screen.yml]
 
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
   verify:
@@ -20,6 +21,9 @@ jobs:
       run:
         shell: bash
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install runner dependencies
         run: |
           python -m pip install --quiet kaggle==2.2.5 playwright==1.60.0 pillow numpy
@@ -48,20 +52,7 @@ jobs:
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/gga-private"
-          curl -fsSL https://www.kaggle.com/kernels/scriptcontent/378721190/download -o "$root/v21.json"
-          echo "489780498b9a9a18b378b7fa6b7325aae7647662e4d5d34b38a4d1364965186c  $root/v21.json" | sha256sum -c -
-          python - "$root" <<'PYCODE'
-          import json, pathlib, sys
-          root=pathlib.Path(sys.argv[1])
-          package=root/"solvers"
-          package.mkdir()
-          for cell in json.loads((root/"v21.json").read_bytes())["cells"]:
-              text="".join(cell["source"])
-              prefix="%%writefile /kaggle/working/solvers/"
-              if text.startswith(prefix):
-                  filename, body=text[len(prefix):].split("\n",1)
-                  (package/pathlib.Path(filename.strip()).name).write_text(body)
-          PYCODE
+          cp -r "$GITHUB_WORKSPACE/baselines/v21_sample_solver/solvers" "$root/solvers"
           cat > "$root/policy.py" <<'PYCODE'
           import json, os, time
           from solvers.dispatch import Agent as Dispatch
