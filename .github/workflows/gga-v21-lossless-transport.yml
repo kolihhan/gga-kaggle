@@ -1,0 +1,131 @@
+# Same official four-sample 12-second CPU trace per game, seed 0.
+# A sends raw protocol-5 observation bytes; B applies zlib level 1 and decodes.
+# Keep for transport research only with >=30 identical A/B/live actions per
+# game, zero timeouts/errors, >=10% byte savings and <=2 ms median codec cost
+# in at least 3 games. Never infer Kaggle score or official transport savings.
+name: GGA V21 four-game lossless transport replay
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-v21-lossless-transport.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install runner dependencies
+        run: |
+          python -m pip install --quiet kaggle==2.2.5 playwright==1.60.0 pillow numpy
+          python -m playwright install --with-deps chromium
+      - name: Download official files without publishing them
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga-private"
+          mkdir -m 700 "$root" "$root/config" "$root/unpacked"
+          export KAGGLE_CONFIG_DIR="$root/config"
+          test -n "$KAGGLE_API_TOKEN"
+          if ! kaggle competitions download -c generalist-gaming-agent -p "$root" >"$root/download.log" 2>&1; then
+            echo 'Official bundle download failed.'
+            exit 1
+          fi
+          if ! python -m zipfile -e "$root/generalist-gaming-agent.zip" "$root/unpacked" >"$root/extract.log" 2>&1; then
+            echo 'Official bundle extraction failed.'
+            exit 1
+          fi
+      - name: Measure V21 sample solver callbacks, no model
+        env:
+          GGA_HEADLESS: '1'
+          GGA_SEED: '0'
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga-private"
+          cp -r "$GITHUB_WORKSPACE/baselines/v21_sample_solver/solvers" "$root/solvers"
+          cat > "$root/policy.py" <<'PYCODE'
+          import os, pickle
+          from solvers.dispatch import Agent as Dispatch
+
+          class Agent:
+              def __init__(self):
+                  self.agent = Dispatch()
+
+              def step(self, obs, tools):
+                  action = self.agent.step(obs, tools)
+                  with open(os.environ["GGA_TRACE"], "ab") as out:
+                      pickle.dump((obs, tools, action, type(self.agent.solver).__module__), out)
+                  return action
+          PYCODE
+          cat > "$root/replay.py" <<'PYCODE'
+          import json, os, pickle, statistics, sys, time, zlib
+          from solvers.dispatch import Agent
+          game=sys.argv[1]
+          agents=[Agent(),Agent()]
+          rows=0
+          mismatch=0
+          wrong_solver=0
+          byte_counts=[0,0]
+          times=[[],[]]
+          codec_ms=[]
+          with open(os.environ["GGA_TRACE"], "rb") as trace:
+              while True:
+                  try:
+                      obs,tools,live,module=pickle.load(trace)
+                  except EOFError:
+                      break
+                  payload=pickle.dumps(obs,protocol=5)
+                  actions=[None,None]
+                  for arm in (range(2) if rows%2==0 else reversed(range(2))):
+                      start=time.perf_counter()
+                      wire=payload
+                      decoded=payload
+                      if arm:
+                          wire=zlib.compress(payload,level=1)
+                          decoded=zlib.decompress(wire)
+                          codec_ms.append(1000*(time.perf_counter()-start))
+                          assert decoded==payload
+                      actions[arm]=agents[arm].step(pickle.loads(decoded),tools)
+                      times[arm].append(1000*(time.perf_counter()-start))
+                      byte_counts[arm]+=len(wire)
+                  outputs=[(action.tool,action.params) for action in [live,*actions]]
+                  mismatch+=not(outputs[0]==outputs[1]==outputs[2])
+                  wrong_solver+=module!="solvers."+game or any(
+                      type(agent.solver).__module__!="solvers."+game for agent in agents)
+                  rows+=1
+          print("GGA_LOSSLESS "+json.dumps(dict(game=game,rows=rows,mismatch=mismatch,
+              wrong_solver=wrong_solver,bytes=byte_counts,
+              median_codec_ms=statistics.median(codec_ms) if codec_ms else None,
+              median_decode_step_ms=[statistics.median(x) if x else None for x in times])))
+          PYCODE
+          game_py="$(find "$root/unpacked" -path '*/gga/game.py' -print -quit)"
+          test -n "$game_py"
+          cd "$(dirname "$(dirname "$game_py")")"
+          export PYTHONPATH="$root:$PWD"
+          for game in asteroid_capitalist blarglike cavebots off_line; do
+            export GGA_TRACE="$root/$game.trace"
+            start=$SECONDS
+            live=0
+            replay=0
+            timeout --kill-after=3s 60s python -m gga.game --game "$game" --agent "$root/policy.py" --minutes 0.2 >"$root/$game.live" 2>&1 || live=$?
+            if [[ -s "$GGA_TRACE" ]]; then
+              timeout 45s python "$root/replay.py" "$game" >"$root/$game.replay" 2>&1 || replay=$?
+              grep '^GGA_LOSSLESS {' "$root/$game.replay" || true
+            fi
+            live_errors=$(grep -Ec 'solver step failed|Traceback|failed to load' "$root/$game.live" || true)
+            replay_errors=0
+            if [[ -f "$root/$game.replay" ]]; then replay_errors=$(grep -Ec 'solver step failed|Traceback|failed to load' "$root/$game.replay" || true); fi
+            echo "GGA_LOSSLESS_STATUS game=$game live=$live replay=$replay wall_s=$((SECONDS-start)) live_errors=$live_errors replay_errors=$replay_errors"
+          done
+      - name: Remove transient competition files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/gga-private"
