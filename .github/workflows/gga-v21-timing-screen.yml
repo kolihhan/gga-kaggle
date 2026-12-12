@@ -1,0 +1,113 @@
+# Hypothesis: a shared 50 ms minimum callback service time smooths V21 solver
+# replies without changing their dispatch grid. One CPU practice rollout per
+# game, seed 0, 12 s. Replay the same measured callbacks/actions through A
+# (immediate) and B (50 ms floor). Clock model: callback starts on a 200 ms grid.
+# Retain only if range shrinks in >=3 games, zero changed active slots,
+# and every game delivers >=10 callbacks without errors or timeouts.
+name: GGA V21 four-game timing screen
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-v21-timing-screen.yml]
+
+permissions: {}
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install runner dependencies
+        run: |
+          python -m pip install --quiet kaggle==2.2.5 playwright==1.60.0 pillow numpy
+          python -m playwright install --with-deps chromium
+      - name: Download official files without publishing them
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga-private"
+          mkdir -m 700 "$root" "$root/config" "$root/unpacked"
+          export KAGGLE_CONFIG_DIR="$root/config"
+          test -n "$KAGGLE_API_TOKEN"
+          if ! kaggle competitions download -c generalist-gaming-agent -p "$root" >"$root/download.log" 2>&1; then
+            echo 'Official bundle download failed.'
+            exit 1
+          fi
+          if ! python -m zipfile -e "$root/generalist-gaming-agent.zip" "$root/unpacked" >"$root/extract.log" 2>&1; then
+            echo 'Official bundle extraction failed.'
+            exit 1
+          fi
+      - name: Measure V21 sample solver callbacks, no model
+        env:
+          GGA_HEADLESS: '1'
+          GGA_SEED: '0'
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga-private"
+          curl -fsSL https://www.kaggle.com/kernels/scriptcontent/378721190/download -o "$root/v21.json"
+          echo "489780498b9a9a18b378b7fa6b7325aae7647662e4d5d34b38a4d1364965186c  $root/v21.json" | sha256sum -c -
+          python - "$root" <<'PYCODE'
+          import json, pathlib, sys
+          root=pathlib.Path(sys.argv[1])
+          package=root/"solvers"
+          package.mkdir()
+          for cell in json.loads((root/"v21.json").read_bytes())["cells"]:
+              text="".join(cell["source"])
+              prefix="%%writefile /kaggle/working/solvers/"
+              if text.startswith(prefix):
+                  filename, body=text[len(prefix):].split("\n",1)
+                  (package/pathlib.Path(filename.strip()).name).write_text(body)
+          PYCODE
+          cat > "$root/policy.py" <<'PYCODE'
+          import json, os, time
+          from solvers.dispatch import Agent as Dispatch
+
+          class Agent:
+              def __init__(self):
+                  self.agent = Dispatch()
+
+              def step(self, obs, tools):
+                  start = time.perf_counter_ns()
+                  action = self.agent.step(obs, tools)
+                  duration = time.perf_counter_ns()-start
+                  with open(os.environ["GGA_TIMINGS"], "a", encoding="ascii") as out:
+                      out.write(json.dumps([duration, action.tool, type(self.agent.solver).__module__])+"\n")
+                  return action
+          PYCODE
+          game_py="$(find "$root/unpacked" -path '*/gga/game.py' -print -quit)"
+          test -n "$game_py"
+          cd "$(dirname "$(dirname "$game_py")")"
+          export PYTHONPATH="$root:$PWD"
+          for game in asteroid_capitalist blarglike cavebots off_line; do
+            export GGA_TIMINGS="$root/$game.jsonl"
+            start=$SECONDS
+            rc=0
+            timeout --kill-after=3s 75s python -m gga.game --game "$game" --agent "$root/policy.py" --minutes 0.2 >"$root/$game.log" 2>&1 || rc=$?
+            python - "$game" "$rc" "$((SECONDS-start))" "$root/$game.log" <<'PYCODE'
+          import json, math, os, pathlib, statistics, sys
+          game, rc, wall, log = sys.argv[1:]
+          path=pathlib.Path(os.environ["GGA_TIMINGS"])
+          rows=[json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+          raw=pathlib.Path(log).read_text(errors="replace")
+          errors=raw.count("solver step failed")+raw.count("Traceback")+raw.count("failed to load")
+          a=[ns/1e6 for ns, _, _ in rows]
+          b=[max(ms,50.0) for ms in a]
+          result=dict(game=game,exit=int(rc),wall_s=int(wall),callbacks=len(a),errors=errors,
+                      solver_ok=bool(rows) and all(module=="solvers."+game for _,_,module in rows),
+                      active=sum(tool!="skip" for _,tool,_ in rows))
+          if a:
+              result.update(a_median_ms=statistics.median(a),b_median_ms=statistics.median(b),
+                  a_range_ms=max(a)-min(a),b_range_ms=max(b)-min(b),
+                  added_total_ms=sum(b)-sum(a),
+                  changed_active_slots=sum(tool!="skip" and math.ceil(x/200)!=math.ceil(y/200)
+                      for (_,tool,_),x,y in zip(rows,a,b)))
+          print("GGA_TIMING "+json.dumps(result))
+          PYCODE
+          done
+      - name: Remove transient competition files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/gga-private"
