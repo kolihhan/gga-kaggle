@@ -1,0 +1,9 @@
+# GGA V21 trace admission: don't reimplement existing controller continuity
+
+2026-12-13 18:00 MYT. Exact [V21 source](https://www.kaggle.com/code/ozertuu/gga-agent-0-429?scriptVersionId=378721190) already lets a timed program finish rather than replacing it on every actor reply, invokes the actor just before it ends, and hands control back on major screen changes. The published architecture also has a 5 Hz closed-loop controller, trial/lead logic and failed/empty actor fallback. A proposal to merely let a program run to completion, add a controller, or retry blindly is therefore not novel against this anchor.
+
+[AutoPILOT ablation, Table 4](https://arxiv.org/html/2611.28202v1) removes the controller and reports 62.5%→50.8% on its difficult real-time tasks; its ablation motivates keeping the controller, not adding the same capability to V21 or predicting its score. Tests use a different model and benchmark.
+
+[Exact V21 notebook log](https://www.kaggle.com/code/ozertuu/gga-agent-0-429/log?scriptVersionId=378721190) confirms zero coach calls and fallbacks in the public notebook job and explicitly marks its submission.parquet as a placeholder; it is not an actual gameplay failure trace. The artifact is therefore insufficient for deciding which per-game generic intervention would help. No A/A, score, GPU, or submission.
+
+Next admissible work: locate a V21 real-game trace restricted to official public practice scenes with action/termination/replan reasons and timing, distinguishing model transport failure, stale actions, and controller never yielding. A paired failure-specific change is justified only if the same failure is recurring under the fixed official sample conditions and a permitted outcome metric exists. If there is no official sample metric, a later version-specific competition score proposal would be aggregate-only; don't claim it as four-game paired evidence.
