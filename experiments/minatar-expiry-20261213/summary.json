@@ -1,0 +1,97 @@
+{
+  "aa": 40,
+  "pairs": 384,
+  "elapsed_s": 12.414309335003054,
+  "decision": "STOP",
+  "log_sha256": "bcb1a090b240b2ffd24193b1ae40a15fc0f95579e119658031854b17d295f0a4",
+  "games": {
+    "asterix": {
+      "A": 0.6354166666666666,
+      "B": 0.65625,
+      "delta": 0.020833333333333332,
+      "wins": 16,
+      "losses": 15,
+      "ties": 65,
+      "terminal": [
+        96,
+        96
+      ],
+      "changed_horizon": 64,
+      "shared_delta_sum": -7,
+      "tail_delta_sum": 9,
+      "tail_changed_pairs": 16,
+      "replaced": 639,
+      "train_seed_delta": {
+        "31": -0.125,
+        "37": 0.0625,
+        "43": 0.125
+      }
+    },
+    "breakout": {
+      "A": 1.03125,
+      "B": 1.3125,
+      "delta": 0.28125,
+      "wins": 21,
+      "losses": 8,
+      "ties": 67,
+      "terminal": [
+        96,
+        96
+      ],
+      "changed_horizon": 29,
+      "shared_delta_sum": 0,
+      "tail_delta_sum": 27,
+      "tail_changed_pairs": 29,
+      "replaced": 93,
+      "train_seed_delta": {
+        "31": 0.3125,
+        "37": 0.28125,
+        "43": 0.25
+      }
+    },
+    "freeway": {
+      "A": 9.510416666666666,
+      "B": 9.104166666666666,
+      "delta": -0.40625,
+      "wins": 20,
+      "losses": 38,
+      "ties": 38,
+      "terminal": [
+        0,
+        0
+      ],
+      "changed_horizon": 0,
+      "shared_delta_sum": -39,
+      "tail_delta_sum": 0,
+      "tail_changed_pairs": 0,
+      "replaced": 14588,
+      "train_seed_delta": {
+        "31": 0,
+        "37": -0.5625,
+        "43": -0.65625
+      }
+    },
+    "seaquest": {
+      "A": 0.20833333333333334,
+      "B": 0.1875,
+      "delta": -0.020833333333333332,
+      "wins": 8,
+      "losses": 8,
+      "ties": 80,
+      "terminal": [
+        64,
+        64
+      ],
+      "changed_horizon": 48,
+      "shared_delta_sum": -2,
+      "tail_delta_sum": 0,
+      "tail_changed_pairs": 6,
+      "replaced": 6619,
+      "train_seed_delta": {
+        "31": 0,
+        "37": 0.0625,
+        "43": -0.125
+      }
+    }
+  }
+}
