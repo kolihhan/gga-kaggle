@@ -11,3 +11,9 @@ local wall cap and at least three games reveal additional valid native score or
 progress in at least one seed, or a new natural terminal after step 60. A
 numeric change during a menu screen does not qualify. Otherwise retire this
 fixed-script route. No claims about agent improvement.
+
+Reproduction from the repository root with the pinned public GameWorld checkout
+served on localhost:8176. Only replace the horizon and remove the second repeat:
+
+    sed -e 's/range(60)/range(150)/' -e 's/for arm in ("A1","A2"):/for arm in ("window",):/' experiments/gameworld_replay/seeded_aa.py > /tmp/gga-window-replay.py
+    timeout 240 python /tmp/gga-window-replay.py
