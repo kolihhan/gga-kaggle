@@ -1,0 +1,226 @@
+{
+  "aa_episodes": 512,
+  "identity_pairs": 128,
+  "transfer_pairs": 384,
+  "games_passing": 3,
+  "regression_veto": true,
+  "decision": "STOP",
+  "games": {
+    "asterix": {
+      "n": 96,
+      "A": 0.78125,
+      "B": 0.5208333333333334,
+      "delta": -0.2604166666666667,
+      "wins": 14,
+      "losses": 24,
+      "ties": 58,
+      "terminal": [
+        96,
+        96
+      ],
+      "predecessors": {
+        "breakout": {
+          "n": 32,
+          "A": 0.78125,
+          "B": 0.375,
+          "delta": -0.40625,
+          "wins": 3,
+          "losses": 10,
+          "ties": 19,
+          "terminal": [
+            32,
+            32
+          ]
+        },
+        "freeway": {
+          "n": 32,
+          "A": 0.78125,
+          "B": 0.5625,
+          "delta": -0.21875,
+          "wins": 3,
+          "losses": 6,
+          "ties": 23,
+          "terminal": [
+            32,
+            32
+          ]
+        },
+        "seaquest": {
+          "n": 32,
+          "A": 0.78125,
+          "B": 0.625,
+          "delta": -0.15625,
+          "wins": 8,
+          "losses": 8,
+          "ties": 16,
+          "terminal": [
+            32,
+            32
+          ]
+        }
+      }
+    },
+    "breakout": {
+      "n": 96,
+      "A": 0,
+      "B": 0.7083333333333334,
+      "delta": 0.7083333333333334,
+      "wins": 44,
+      "losses": 0,
+      "ties": 52,
+      "terminal": [
+        96,
+        96
+      ],
+      "predecessors": {
+        "asterix": {
+          "n": 32,
+          "A": 0,
+          "B": 0.75,
+          "delta": 0.75,
+          "wins": 12,
+          "losses": 0,
+          "ties": 20,
+          "terminal": [
+            32,
+            32
+          ]
+        },
+        "freeway": {
+          "n": 32,
+          "A": 0,
+          "B": 0.625,
+          "delta": 0.625,
+          "wins": 20,
+          "losses": 0,
+          "ties": 12,
+          "terminal": [
+            32,
+            32
+          ]
+        },
+        "seaquest": {
+          "n": 32,
+          "A": 0,
+          "B": 0.75,
+          "delta": 0.75,
+          "wins": 12,
+          "losses": 0,
+          "ties": 20,
+          "terminal": [
+            32,
+            32
+          ]
+        }
+      }
+    },
+    "freeway": {
+      "n": 96,
+      "A": 0,
+      "B": 0.5208333333333334,
+      "delta": 0.5208333333333334,
+      "wins": 27,
+      "losses": 0,
+      "ties": 69,
+      "terminal": [
+        0,
+        0
+      ],
+      "predecessors": {
+        "asterix": {
+          "n": 32,
+          "A": 0,
+          "B": 0.78125,
+          "delta": 0.78125,
+          "wins": 14,
+          "losses": 0,
+          "ties": 18,
+          "terminal": [
+            0,
+            0
+          ]
+        },
+        "breakout": {
+          "n": 32,
+          "A": 0,
+          "B": 0.78125,
+          "delta": 0.78125,
+          "wins": 13,
+          "losses": 0,
+          "ties": 19,
+          "terminal": [
+            0,
+            0
+          ]
+        },
+        "seaquest": {
+          "n": 32,
+          "A": 0,
+          "B": 0,
+          "delta": 0,
+          "wins": 0,
+          "losses": 0,
+          "ties": 32,
+          "terminal": [
+            0,
+            0
+          ]
+        }
+      }
+    },
+    "seaquest": {
+      "n": 96,
+      "A": 0.03125,
+      "B": 0.23958333333333334,
+      "delta": 0.20833333333333334,
+      "wins": 20,
+      "losses": 3,
+      "ties": 73,
+      "terminal": [
+        96,
+        96
+      ],
+      "predecessors": {
+        "asterix": {
+          "n": 32,
+          "A": 0.03125,
+          "B": 0.03125,
+          "delta": 0,
+          "wins": 1,
+          "losses": 1,
+          "ties": 30,
+          "terminal": [
+            32,
+            32
+          ]
+        },
+        "breakout": {
+          "n": 32,
+          "A": 0.03125,
+          "B": 0.375,
+          "delta": 0.34375,
+          "wins": 11,
+          "losses": 1,
+          "ties": 20,
+          "terminal": [
+            32,
+            32
+          ]
+        },
+        "freeway": {
+          "n": 32,
+          "A": 0.03125,
+          "B": 0.3125,
+          "delta": 0.28125,
+          "wins": 8,
+          "losses": 1,
+          "ties": 23,
+          "terminal": [
+            32,
+            32
+          ]
+        }
+      }
+    }
+  }
+}
