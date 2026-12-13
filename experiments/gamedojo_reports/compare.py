@@ -23,7 +23,8 @@ def fetch(key):
     with urlopen(f"{ROOT}/{case}/{tier}/seed-{seed:04d}/report.json",timeout=8) as response:
         raw=response.read(100000)
     report=json.loads(raw)
-    assert (report["case"],report["tier"],report["seed"])==key
+    canonical = "3d/minecraft_iron_golem" if case == "minecraft/minecraft_iron_golem" else case
+    assert (report["case"],report["tier"],report["seed"]) == (canonical,tier,seed), (key,report["case"],report["tier"],report["seed"])
     result={k:report.get(k) for k in ("outcome","seconds","wall_seconds","rules","boss_damage")}
     return key, dict(**result,sha256=hashlib.sha256(raw).hexdigest())
 
