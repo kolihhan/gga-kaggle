@@ -1,0 +1,2 @@
+{"subset": "all_frozen", "pairs": 81, "mean_delta": -0.467777777777777, "wins": 46, "losses": 35, "ties": 0, "harmonic_models": 9, "mean_harmonic_delta": 0.8585026768392331}
+{"subset": "exclude_replaced_and_known_empty", "pairs": 67, "mean_delta": 0.15447761194029933, "wins": 39, "losses": 28, "ties": 0, "harmonic_models": 7, "mean_harmonic_delta": 2.0545311356060645}
