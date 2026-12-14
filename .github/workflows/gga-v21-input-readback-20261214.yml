@@ -1,0 +1,42 @@
+name: Read only - GGA V1 saved input references
+run-name: Verify actual saved GGA V1 input references without running Kaggle
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-v21-input-readback-20261214.yml]
+permissions: {}
+jobs:
+  metadata:
+    timeout-minutes: 3
+    runs-on: ubuntu-latest
+    steps:
+      - name: Read only GetKernel (no launch, no downloads)
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        shell: bash
+        run: |
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+          timeout 75s python -u - <<'PY'
+          import json
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest
+          allowed = "ozertuu/gga-sglang-cache-builder"
+          for owner, slug, version, expected in [
+              ("kolihhan", "gga-v21-four-official-samples-20261214", "v1", 151985371),
+              ("ozertuu", "gga-agent-0-429", "v21", 147459446),
+          ]:
+              q = ApiGetKernelRequest()
+              q.user_name, q.kernel_slug, q.version_label = owner, slug, version
+              try:
+                  with api.build_kaggle_client() as k:
+                      r = k.kernels.kernels_api_client.get_kernel(q)
+                  m = r.metadata
+                  assert m is not None and int(m.id) == expected
+                  got = m.kernel_data_sources or []
+                  parsed = json.loads(r.to_json())
+                  groups = [("kernel", got), ("dataset", m.dataset_data_sources or []), ("model", m.model_data_sources or []), ("competition", m.competition_data_sources or [])]
+                  print("safe_saved_metadata=" + json.dumps({"owner": owner, "id": expected, "current_version": int(m.current_version_number), "k_source_count": len(got), "k_expected_bare": allowed in got, "k_expected_v3": allowed + "/3" in got, "k_unrecognized_count": sum(x not in (allowed, allowed+"/3") for x in got), "counts": {label:len(vals) for label, vals in groups}, "metadata_version_keys": [key for key in ("versionId", "currentVersionNumber", "currentVersionId", "kernelVersionId") if key in parsed.get("metadata", {})]}))
+              except Exception as e:
+                  print("readback_error_class=" + type(e).__name__)
+                  raise SystemExit(1)
+          PY
