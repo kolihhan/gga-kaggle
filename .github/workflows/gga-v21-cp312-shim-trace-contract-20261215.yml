@@ -1,0 +1,68 @@
+name: GGA extract allowlisted structured GGA-05 failure
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-v21-cp312-shim-trace-contract-20261215.yml]
+permissions: {}
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+          timeout 80s python -u - <<'PY'
+          import json,re
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest,ApiGetKernelSessionStatusRequest,ApiListKernelSessionOutputRequest
+          slug="gga-v21-cp312-shim-four-20261215"
+          def req(cls):
+              q=cls()
+              q.user_name,q.kernel_slug,q.version_label="kolihhan",slug,"v1"
+              return q
+          with api.build_kaggle_client() as x:
+              k=x.kernels.kernels_api_client
+              m=k.get_kernel(req(ApiGetKernelRequest)).metadata
+              assert m.id==152207358 and m.current_version_number==1 and m.is_private and not m.enable_internet
+              print("exact_identity_pass=true")
+              print("exact_state="+str(json.loads(k.get_kernel_session_status(req(ApiGetKernelSessionStatusRequest)).to_json()).get("status","")))
+              raw=json.loads(k.list_kernel_session_output(req(ApiListKernelSessionOutputRequest)).to_json())
+          allowed={
+              "official Chromium setup failed":"browser_failed",
+              "model did not initialize within startup budget":"model_not_ready",
+              "practice requires the pinned precompiled cache":"cache_guard",
+              "practice only: refuses competition reruns":"wrong_arm"
+          }
+          seen=set()
+          def emit(kind,key):
+              if (kind,key) not in seen:
+                  print("failure_evidence="+kind+":"+key,flush=True)
+                  seen.add((kind,key))
+          def walk(v,depth=0):
+              if depth>12: return
+              if isinstance(v,dict):
+                  for k,x in v.items():
+                      if k.lower() in {"evalue","message","error","errormessage","exceptionmessage","exception"} and isinstance(x,str):
+                          for msg,flag in allowed.items():
+                              if x==msg: emit("structured",flag)
+                      if k.lower() in {"log","logs","traceback","text","message","output","outputs","error","errors","exception","entries","executionerror"}:
+                          walk(x,depth+1)
+              elif isinstance(v,list):
+                  for x in v: walk(x,depth+1)
+              elif isinstance(v,str):
+                  try: j=json.loads(v)
+                  except (ValueError,TypeError): j=None
+                  if j is not None and j!=v: walk(j,depth+1)
+                  for _ in range(3):
+                      v=v.replace(r'\r','').replace(r'\n','\n').replace(r'\"','"').replace('\\\\','\\')
+                  v=re.sub(r'\x1b\[[0-9;]*m|\\u001b\[[0-9;]*m|\\x1b\[[0-9;]*m','',v)
+                  for msg,flag in allowed.items():
+                      if re.search(r'\bRuntimeError\s*:\s*'+re.escape(msg),v): emit("exception_line",flag)
+                      if re.search(r'["\x27](?:evalue|message|errorMessage)["\x27]\s*:\s*["\x27]'+re.escape(msg)+r'["\x27]',v): emit("encoded_exception_field",flag)
+                  if re.search(r'\bRuntimeError\s*:',v): emit("shape","error_colon")
+                  if re.search(r'\bename\b|\bevalue\b',v): emit("shape","ipython_fields")
+          walk(raw.get("log"))
+          print("failure_evidence_count="+str(len(seen)))
+          PY
