@@ -1,0 +1,156 @@
+name: GGA private native CPU preflight
+run-name: GGA native CPU preflight - single attempt
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-native-cpu-check-20261214.yml]
+permissions:
+  contents: read
+concurrency:
+  group: gga-native-cpu-check-20261214
+  cancel-in-progress: false
+jobs:
+  validate:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Run exactly one private CPU probe
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check --quiet kaggle==2.2.5
+          timeout 410s python -u - <<'PY'
+          import hashlib, json, re, subprocess, time
+          from pathlib import Path
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import (
+              ApiGetKernelRequest, ApiGetKernelSessionStatusRequest,
+              ApiSaveKernelRequest, KernelExecutionType,
+          )
+          owner, slug = "kolihhan", "gga-v21-native-preflight-20261214"
+          target = owner + "/" + slug
+          raw = Path("evaluation/gga-native-python-preflight-20261214.ipynb").read_bytes()
+          sha = "08d33576ee692e63ea1b0630f6e15d487d2fa2f9dfaf1d0a43dfceefc52a7cc2"
+          assert hashlib.sha256(raw).hexdigest() == sha, "locked_notebook_hash_mismatch"
+          nb = json.loads(raw)
+          for cell in nb["cells"]:
+              cell["source"] = "".join(cell["source"])
+          def status_code(exc):
+              return (getattr(getattr(exc, "response", None), "status_code", None)
+                      or getattr(exc, "status_code", None) or getattr(exc, "status", None))
+          def select(cls, version=None):
+              r = cls()
+              r.user_name, r.kernel_slug = owner, slug
+              if version:
+                  r.version_label = version
+              return r
+          with api.build_kaggle_client() as x:
+              kernels = x.kernels.kernels_api_client
+              try:
+                  existing = kernels.get_kernel(select(ApiGetKernelRequest))
+              except Exception as e:
+                  code = status_code(e)
+                  print("target_lookup_http=" + str(code))
+                  if str(code) not in ("403", "404"):
+                      print("absence_not_proven_no_write")
+                      raise SystemExit(2)
+                  # The API can hide missing notebooks behind 403. Do not trust
+                  # that as absence: prove access to our old private control and
+                  # require the authenticated owned-catalog exact search to be empty.
+                  control = ApiGetKernelRequest()
+                  control.user_name = owner
+                  control.kernel_slug = "gga-v21-four-official-samples-20261214"
+                  control.version_label = "v1"
+                  try:
+                      m = kernels.get_kernel(control).metadata
+                      if int(m.id) != 151985371 or not m.is_private:
+                          raise ValueError("wrong_identity_control")
+                      mine = api.kernels_list(mine=True, search=slug, page_size=50)
+                  except Exception as err:
+                      print("owned_catalog_check_failed_no_write=" + type(err).__name__)
+                      raise SystemExit(2)
+                  if not isinstance(mine, (list,tuple)) or len(mine):
+                      print("owned_catalog_not_empty_no_write")
+                      raise SystemExit(2)
+                  print("owned_control_verified=true owned_target_catalog_empty=true")
+              else:
+                  print("target_lookup_returned_no_write")
+                  raise SystemExit(2)
+              req = ApiSaveKernelRequest()
+              req.slug, req.new_title = target, "GGA V21 Native Python Preflight 20261214"
+              req.text = json.dumps(nb, ensure_ascii=False)
+              req.language, req.kernel_type = "python", "notebook"
+              req.enable_gpu, req.enable_tpu, req.enable_internet, req.is_private = False, False, False, True
+              req.session_timeout_seconds = 180
+              req.kernel_execution_type = KernelExecutionType.SAVE_AND_RUN_ALL
+              req.dataset_data_sources = ["dfranzen/pennyroyal-v253/1"]
+              wire = json.loads(req.to_json())
+              assert wire.get("sessionTimeoutSeconds") == 180
+              assert all(not wire.get(k) for k in ("enableGpu","enableTpu","enableInternet"))
+              assert wire.get("isPrivate") is True and not wire.get("machineShape")
+              assert req.dataset_data_sources == ["dfranzen/pennyroyal-v253/1"]
+              assert not any((req.kernel_data_sources, req.competition_data_sources, req.model_data_sources))
+              print("one_write_begin cpu=true private=true internet=false timeout_seconds=180 mounts=1", flush=True)
+              try:
+                  receipt = kernels.save_kernel(req)
+              except Exception as e:
+                  print("write_receipt_unknown_no_retry=" + type(e).__name__, flush=True)
+                  raise SystemExit(3)
+              a = json.loads(receipt.to_json())
+              flags = {k:bool(v) for k,v in a.items() if k.lower().startswith("invalid") or k.lower()=="error"}
+              print("write_response=" + json.dumps({"version":a.get("versionNumber"),"validation_flags":flags}))
+              if any(flags.values()):
+                  raise SystemExit(4)
+              last = ""
+              final = ""
+              for _ in range(18):
+                  try:
+                      res = kernels.get_kernel_session_status(select(ApiGetKernelSessionStatusRequest, "v1"))
+                      d = json.loads(res.to_json())
+                      state = str(d.get("status", "")).lower()
+                      if state != last:
+                          print("probe_status=" + state[:30])
+                          last = state
+                      if state in ("complete","completed","succeeded","success","error","failed","cancelled","canceled"):
+                          final = state
+                          break
+                  except Exception as e:
+                      print("observe_error_class=" + type(e).__name__)
+                  time.sleep(12)
+              if final not in ("complete","completed","succeeded","success"):
+                  print("terminal_or_pending=" + (final or last or "unknown"))
+                  raise SystemExit(5 if final else 0)
+          logs = subprocess.run(["kaggle", "kernels", "logs", target],
+                                capture_output=True, text=True, timeout=30)
+          if logs.returncode:
+              print("private_log_readback_failed_no_retry_of_save=true")
+              raise SystemExit(6)
+          keys = ("native_cp312_and_header", "exact_lock", "exact_uv_wheel", "go")
+          hits = []
+          for line in logs.stdout.splitlines():
+              i = line.find('{')
+              if i < 0:
+                  continue
+              try:
+                  row, _ = json.JSONDecoder().raw_decode(line[i:])
+              except ValueError:
+                  continue
+              if not isinstance(row, dict) or set(row) != {*keys, "python"}:
+                  continue
+              if not all(type(row[k]) is bool for k in keys):
+                  continue
+              if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", str(row["python"])):
+                  continue
+              if row["go"] is not all(row[k] for k in keys[:3]):
+                  continue
+              hits.append(row)
+          if len(hits) != 1:
+              print("validated_probe_json_count=" + str(len(hits)))
+              raise SystemExit(7)
+          print("probe_result=" + json.dumps(hits[0], sort_keys=True))
+          PY
