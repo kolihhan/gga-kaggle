@@ -1,0 +1,67 @@
+name: Read exact GGA CPU V1 output (read only)
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-native-cpu-version-output-20261214.yml]
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Read private Kaggle notebook metadata and current state
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$(mktemp -d)"
+          trap 'rm -rf "$root"' EXIT
+          export KAGGLE_CONFIG_DIR="$root"
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+          timeout 105s python -u - <<'PY'
+          import json, re
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiListKernelSessionOutputRequest
+          req=ApiListKernelSessionOutputRequest()
+          req.user_name="kolihhan"
+          req.kernel_slug="gga-v21-native-python-preflight-20261214"
+          req.version_label="v1"
+          try:
+              with api.build_kaggle_client() as k:
+                  out=k.kernels.kernels_api_client.list_kernel_session_output(req)
+          except Exception as exc:
+              print("version_output_read_failed_http="+str(getattr(getattr(exc,"response",None),"status_code",None)))
+              raise SystemExit(1)
+          blob=out.log or ""
+          keys=("native_cp312_and_header","exact_lock","exact_uv_wheel","go")
+          def check(row):
+              return (isinstance(row,dict) and set(row)=={"python",*keys}
+                      and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+",str(row["python"]))
+                      and all(type(row[k]) is bool for k in keys)
+                      and row["go"] is all(row[k] for k in keys[:3]))
+          def walk(val,depth=0):
+              if depth>5:
+                  return
+              if check(val):
+                  yield val
+              elif isinstance(val,dict):
+                  for item in val.values():
+                      yield from walk(item,depth+1)
+              elif isinstance(val,list):
+                  for item in val:
+                      yield from walk(item,depth+1)
+              elif isinstance(val,str):
+                  for m in re.finditer(r"\{", val[:1_000_000]):
+                      try:
+                          item,_=json.JSONDecoder().raw_decode(val[m.start():])
+                      except ValueError:
+                          continue
+                      yield from walk(item,depth+1)
+          found={json.dumps(x,sort_keys=True) for x in walk(blob)}
+          print(f"version_log_chars={len(blob)} valid_records={len(found)}")
+          if len(found)==1:
+              print("probe_result="+next(iter(found)))
+          else:
+              raise SystemExit(2)
+          PY
