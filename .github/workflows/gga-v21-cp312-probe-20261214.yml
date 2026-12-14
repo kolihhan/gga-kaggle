@@ -1,0 +1,57 @@
+name: GGA V21 CPython 3.12 cold-start component test
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/gga-v21-cp312-probe-20261214.yml']
+permissions: {}
+jobs:
+  cp312:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare no interpreter attachment vs pinned Astral attachment
+        shell: bash
+        run: |
+          set -euo pipefail
+          f='cpython-3.12.16+20261211-x86_64-unknown-linux-gnu-install_only.tar.gz'
+          curl -fsSL --max-time 50 "https://github.com/astral-sh/python-build-standalone/releases/download/20261211/${f/+/%2B}" -o "$RUNNER_TEMP/$f"
+          echo "cd959f38722c05b785b263c2514ef9fae32ee0f216de415986e673d6af73dda7  $RUNNER_TEMP/$f" | sha256sum -c
+          python3 - "$RUNNER_TEMP/$f" <<'PY'
+          import os, pathlib, shutil, statistics, subprocess, sys, tarfile, tempfile, time
+          archive=pathlib.Path(sys.argv[1])
+          print("compressed_bytes",archive.stat().st_size)
+          # Host CPython deliberately excluded from both arms to represent the missing-3.12 case.
+          # A: no input tar. B: only the exact V21-discoverable basename added.
+          # GO only to whole-wheelhouse timing if 10/10 cold B tests have a working cp312
+          # with headers in <=15s each, and 10/10 A runs correctly cannot discover it.
+          def probe(input_root,dest):
+              start=time.monotonic()
+              matches=sorted(input_root.rglob("cpython-3.12*x86_64*linux-gnu*.tar.gz"))
+              if not matches:
+                  return False,time.monotonic()-start
+              with tarfile.open(matches[0]) as tf:
+                  tf.extractall(dest,filter="tar")
+              exe=dest/"python/bin/python3.12"
+              for p in exe.parent.iterdir():
+                  p.chmod(0o755)
+              cp=subprocess.run([str(exe),"-I","-c","import pathlib,sys,sysconfig; assert sys.version_info[:2]==(3,12); assert (pathlib.Path(sysconfig.get_path('include'))/'Python.h').is_file(); print(sys.version.split()[0])"],capture_output=True,text=True,check=True,timeout=5)
+              assert cp.stdout.strip()=="3.12.16"
+              return True,time.monotonic()-start
+          aa,bb=[],[]
+          with tempfile.TemporaryDirectory() as td:
+              root=pathlib.Path(td)
+              for i in range(10):
+                  src=root/"input"
+                  src.mkdir()
+                  aa.append(probe(src,root/"install"))
+                  os.link(archive,src/archive.name)
+                  bb.append(probe(src,root/"install"))
+                  shutil.rmtree(root/"install")
+                  shutil.rmtree(src)
+          print("A_A_expected_absence",sum(not passed for passed,_ in aa),"/10")
+          print("B_cp312_headers",sum(passed for passed,_ in bb),"/10")
+          print("B_cold_seconds", [round(sec,3) for _,sec in bb])
+          print("B_median_s",round(statistics.median(s for _,s in bb),3))
+          assert all(not passed for passed,_ in aa) and all(passed and s<=15 for passed,s in bb)
+          print("GO: actionable CPython component; not full dependency install, GPU timing, gameplay or a score.")
+          PY
