@@ -1,5 +1,9 @@
 # GGA｜Phase 0 实验账本
 
+## 18:30 MYT — locked V21 offline install completed on GitHub CPU
+
+[Run #49260540611/job #151553105249](https://github.com/kolihhan/gga-kaggle/actions/runs/49260540611/job/151553105249) passed on GitHub Ubuntu: 6,640,272,567 compressed bytes in 36.12 s, matching all 211 archive entries and the pinned lock and uv hashes. Exact CPython 3.12.16 bootstrapped; the fully locked no-index install plus exact SGLang `--no-deps` reinstall took **83.47 s**; SGLang entry point and CUDA compiler file were present. This was a CPU dependency validation, not CUDA execution, Kaggle mounting, a model start, an official sample run, or a score. Keep the locked native path. Next gate: exact permitted Kaggle-side availability of the pinned interpreter and package asset and one bounded CPU-only candidate preflight approval before any write. No repeated large download, new GPU or submission.
+
 ## Current decision · 2026-12-14 MYT
 
 - **Reference:** Ozertuu V21 has public **0.429** (script version `378721190`), an external result, not our score. The generic-only reproduction has not produced comparable official games.
