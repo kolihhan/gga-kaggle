@@ -1,0 +1,43 @@
+name: Resolve GGA private toolchain metadata (read only)
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [".github/workflows/gga-cp312-exact-metadata-20261214.yml"]
+permissions: {}
+jobs:
+  read:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Ask Kaggle for exact dataset metadata and status
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          timeout 75s python -u - <<'PY'
+          import json
+          from kaggle import api
+          from kagglesdk.datasets.types.dataset_api_service import ApiGetDatasetRequest, ApiGetDatasetStatusRequest
+          ref="gga-cp312-toolchain-private-20261214"
+          with api.build_kaggle_client() as k:
+              client=k.datasets.dataset_api_client
+              for key,cls,call in (("metadata",ApiGetDatasetRequest,client.get_dataset),("status",ApiGetDatasetStatusRequest,client.get_dataset_status)):
+                  q=cls()
+                  q.owner_slug="kolihhan"
+                  q.dataset_slug=ref
+                  try:
+                      d=json.loads(call(q).to_json())
+                  except Exception as exc:
+                      code=getattr(getattr(exc,"response",None),"status_code",None)
+                      print(f"{key}_http={code if isinstance(code,int) else 'unknown'}")
+                      continue
+                  print(f"{key}_returned=true")
+                  if key=="status":
+                      text=str(d.get("status","")).lower()
+                      print("exact_dataset_state="+(text if text in {"ready","creating","error","pending","failed","processing","complete"} else "unknown"))
+                  else:
+                      print("exact_is_private="+str(d.get("isPrivate") is True).lower())
+                      n=d.get("currentVersionNumber")
+                      print(f"exact_current_version={n if type(n) is int else 'unknown'}")
+          PY
