@@ -1,0 +1,65 @@
+name: Read GGA native CPU preflight result (no launch)
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-native-cpu-readback-20261214.yml]
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Read private Kaggle notebook metadata and current state
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$(mktemp -d)"
+          trap 'rm -rf "$root"' EXIT
+          export KAGGLE_CONFIG_DIR="$root"
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+          timeout 105s python -u - <<'PY'
+          import json, re, subprocess
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest
+          slug="gga-v21-native-preflight-20261214"
+          q=ApiGetKernelRequest()
+          q.user_name="kolihhan"
+          q.kernel_slug=slug
+          q.version_label="v1"
+          try:
+              with api.build_kaggle_client() as k:
+                  r=k.kernels.kernels_api_client.get_kernel(q)
+              m=r.metadata
+              print(f"confirm_kernel_id={int(m.id)} version={int(m.current_version_number)}")
+              if int(m.current_version_number)!=1 or not m.is_private or m.enable_internet:
+                  raise ValueError("unexpected_private_version")
+              print("confirm_private=true confirm_offline=true")
+              s=subprocess.run(["kaggle","kernels","status",f"kolihhan/{slug}"],text=True,capture_output=True,timeout=25,check=False)
+              mt=re.search(r'\b(QUEUED|PENDING|RUNNING|COMPLETE|COMPLETED|ERROR|FAILED|CANCELLED|CANCELED|ABORTED)\b',s.stdout)
+              print("confirm_status="+ (mt.group(1) if s.returncode==0 and mt else "UNKNOWN"),flush=True)
+              log=subprocess.run(["kaggle","kernels","logs",f"kolihhan/{slug}"],capture_output=True,text=True,timeout=30,check=False)
+              keys=("native_cp312_and_header","exact_lock","exact_uv_wheel","go")
+              hits=[]
+              for line in log.stdout.splitlines():
+                  pos=line.find("{")
+                  if pos<0:
+                      continue
+                  try:
+                      row,_=json.JSONDecoder().raw_decode(line[pos:])
+                  except ValueError:
+                      continue
+                  if (isinstance(row,dict) and set(row)=={"python",*keys}
+                      and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+",str(row["python"]))
+                      and all(type(row[k]) is bool for k in keys)
+                      and row["go"] is all(row[k] for k in keys[:3])):
+                      hits.append(row)
+              if log.returncode or len(hits)!=1:
+                  print(f"probe_readback_unverified exit={log.returncode} matched={len(hits)}")
+                  raise SystemExit(2)
+              print("probe_result="+json.dumps(hits[0],sort_keys=True))
+          except Exception as exc:
+              print("confirm_failed_http="+str(getattr(getattr(exc,"response",None),"status_code",None)),flush=True)
+              raise SystemExit(1)
+          PY
