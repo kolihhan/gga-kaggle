@@ -1,0 +1,50 @@
+name: GGA Kaggle account and quota (read only)
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-v21-free-quota-readback-20261215.yml]
+permissions: {}
+jobs:
+  preflight:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Install Kaggle CLI
+        run: python -m pip install --quiet kaggle==2.2.5
+      - name: Verify Kaggle account and quota without printing credentials
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          export KAGGLE_CONFIG_DIR="$d/config" KAGGLE_MAX_RETRIES=0
+          mkdir "$KAGGLE_CONFIG_DIR"
+          if timeout 25s kaggle kernels list --mine --search gga --csv >"$d/own" 2>"$d/own.err"; then
+            python - "$d/own" <<'PY'
+          import csv, re, sys
+          with open(sys.argv[1], newline="") as f:
+              owners = {m.group(1).lower() for row in csv.DictReader(f) for value in row.values()
+                        if isinstance(value,str) for m in [re.fullmatch(r"([\w-]+)/[\w-]+",value.strip())] if m}
+          print("expected_account_verified=" + str(owners == {"kolihhan"}).lower())
+          if owners != {"kolihhan"}:
+              raise SystemExit(1)
+          PY
+          else echo 'expected_account_verified=unknown'; exit 1; fi
+          if timeout 25s kaggle quota --csv >"$d/quota" 2>"$d/quota.err"; then
+            python - "$d/quota" <<'PY'
+          import csv, re, sys
+          with open(sys.argv[1], newline="") as f:
+              rows=[r for r in csv.DictReader(f) if (r.get("resource") or "").strip().upper()=="GPU"]
+          val=rows[0].get("remaining","") if len(rows)==1 else ""
+          m=re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(?:h|hours?)?\s*",val,re.I)
+          print("account_gpu_quota_at_least_60_minutes=" + ("unknown" if not m else str(float(m.group(1))>=1).lower()))
+          print("specific_accelerator_availability=not_checked")
+          PY
+          else echo 'account_gpu_quota_at_least_60_minutes=unknown'; fi
+          if timeout 25s kaggle competitions files -c generalist-gaming-agent --csv >"$d/files" 2>"$d/files.err" && test -s "$d/files"; then
+            echo 'competition_file_listing=accessible'
+          else echo 'competition_file_listing=unverified'; fi
+          echo 'kaggle_write_performed=false'
