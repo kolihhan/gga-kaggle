@@ -1,0 +1,166 @@
+name: GGA approved one-time CPU mount validation
+run-name: GGA CPU mount validation - one approved attempt
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-approved-cpu-mount-20261214.yml]
+permissions:
+  contents: read
+concurrency:
+  group: gga-approved-cpu-mount-20261214
+  cancel-in-progress: false
+jobs:
+  validate:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Save and run only the approved CPU probe once
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check --quiet kaggle==2.2.5
+          timeout 410s python -u - <<'PY'
+          import hashlib, json, time
+          from pathlib import Path
+          from urllib.parse import urljoin, urlsplit
+          import requests
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import (
+              ApiGetKernelRequest, ApiGetKernelSessionStatusRequest,
+              ApiListKernelSessionOutputRequest, ApiSaveKernelRequest, KernelExecutionType,
+          )
+          owner, slug = "kolihhan", "gga-cache-cpu-preflight-20261214"
+          target = owner + "/" + slug
+          image = "gcr.io/kaggle-private-byod/python@sha256:9a6bcfda6d03b2cd9aa347ee8c1bae62043328ed0f4afe9bda014e4f8bbf9435"
+          raw = Path("evaluation/gga-cache-cpu-preflight.ipynb").read_bytes()
+          sha = "155f86a5879223945edfe62213b282954dd1ec5a045a440f2225930c8be8933f"
+          assert hashlib.sha256(raw).hexdigest() == sha, "approved_notebook_hash_mismatch"
+          nb = json.loads(raw)
+          for cell in nb["cells"]:
+              cell["source"] = "".join(cell["source"])
+          def status_code(exc):
+              return (getattr(getattr(exc, "response", None), "status_code", None)
+                      or getattr(exc, "status_code", None) or getattr(exc, "status", None))
+          def select(cls, version=None):
+              r = cls()
+              r.user_name, r.kernel_slug = owner, slug
+              if version:
+                  r.version_label = version
+              return r
+          with api.build_kaggle_client() as x:
+              kernels = x.kernels.kernels_api_client
+              try:
+                  existing = kernels.get_kernel(select(ApiGetKernelRequest))
+              except Exception as e:
+                  code = status_code(e)
+                  print("target_lookup_http=" + str(code))
+                  if str(code) != "404":
+                      print("absence_not_proven_no_write")
+                      raise SystemExit(2)
+              else:
+                  print("target_lookup_returned_no_write")
+                  raise SystemExit(2)
+              req = ApiSaveKernelRequest()
+              req.slug, req.new_title = target, "GGA Cache CPU Preflight 20261214"
+              req.text = json.dumps(nb, ensure_ascii=False)
+              req.language, req.kernel_type = "python", "notebook"
+              req.enable_gpu, req.enable_tpu, req.enable_internet, req.is_private = False, False, False, True
+              req.session_timeout_seconds = 180
+              req.kernel_execution_type = KernelExecutionType.SAVE_AND_RUN_ALL
+              req.docker_image, req.docker_image_pinning_type = image, "original"
+              req.kernel_data_sources = ["ozertuu/gga-sglang-cache-builder/3"]
+              req.dataset_data_sources = ["dfranzen/pennyroyal-v253/1"]
+              req.competition_data_sources = ["generalist-gaming-agent"]
+              req.model_data_sources = [
+                  "dfranzen/intel-qwen3.8-flash-next-w4a16-autoround/Transformers/default/1",
+                  "dfranzen/albucino-qwen3-8-flash-next-drafter/Transformers/default/1",
+              ]
+              wire = json.loads(req.to_json())
+              assert wire.get("sessionTimeoutSeconds") == 180
+              assert all(not wire.get(k) for k in ("enableGpu","enableTpu","enableInternet"))
+              assert wire.get("isPrivate") is True and not wire.get("machineShape")
+              print("one_write_begin cpu=true private=true internet=false timeout_seconds=180 mounts=5", flush=True)
+              try:
+                  receipt = kernels.save_kernel(req)
+              except Exception as e:
+                  print("write_receipt_unknown_no_retry=" + type(e).__name__, flush=True)
+                  raise SystemExit(3)
+              a = json.loads(receipt.to_json())
+              flags = {k:bool(v) for k,v in a.items() if k.lower().startswith("invalid") or k.lower()=="error"}
+              print("write_response=" + json.dumps({"version":a.get("versionNumber"),"validation_flags":flags}))
+              if any(flags.values()):
+                  raise SystemExit(4)
+              last = ""
+              final = ""
+              for _ in range(18):
+                  try:
+                      res = kernels.get_kernel_session_status(select(ApiGetKernelSessionStatusRequest, "v1"))
+                      d = json.loads(res.to_json())
+                      state = str(d.get("status", "")).lower()
+                      if state != last:
+                          print("probe_status=" + state[:30])
+                          last = state
+                      if state in ("complete","completed","succeeded","success","error","failed","cancelled","canceled"):
+                          final = state
+                          break
+                  except Exception as e:
+                      print("observe_error_class=" + type(e).__name__)
+                  time.sleep(12)
+              if final not in ("complete","completed","succeeded","success"):
+                  print("terminal_or_pending=" + (final or last or "unknown"))
+                  raise SystemExit(5 if final else 0)
+              res = kernels.list_kernel_session_output(select(ApiListKernelSessionOutputRequest, "v1"))
+              output = json.loads(res.to_json())
+              def walk(v):
+                  if isinstance(v, dict):
+                      yield v
+                      for item in v.values():
+                          yield from walk(item)
+                  elif isinstance(v, list):
+                      for item in v:
+                          yield from walk(item)
+              name = "gga-cache-preflight.json"
+              matches = [o for o in walk(output) if any(
+                  isinstance(v,str) and k.lower() in {"name","filename","path","filepath"}
+                  and v.rsplit("/",1)[-1] == name for k,v in o.items())]
+              if len(matches) != 1:
+                  print("result_artifact_matches=" + str(len(matches)))
+                  raise SystemExit(6)
+              loc = next((s for k,s in matches[0].items()
+                          if "url" in k.lower() and isinstance(s,str) and s.startswith("https://")), "")
+              report = None
+              for _ in range(4):
+                  u = urlsplit(loc)
+                  h = u.hostname or ""
+                  allowed = ((h == "www.kaggleusercontent.com" and u.path.startswith("/kf/"))
+                             or h in {"www.kaggle.com","api.kaggle.com","storage.googleapis.com"}
+                             or h.endswith(".storage.googleapis.com"))
+                  if u.scheme != "https" or u.username or u.password or not allowed:
+                      raise SystemExit(7)
+                  with requests.get(loc, stream=True, timeout=(6,12), allow_redirects=False) as d:
+                      if d.status_code in {301,302,303,307,308}:
+                          loc = urljoin(loc,d.headers.get("Location",""))
+                          continue
+                      if d.status_code != 200:
+                          print("result_http=" + str(d.status_code))
+                          raise SystemExit(8)
+                      data = d.raw.read(8193,decode_content=True)
+                      if len(data)>8192:
+                          raise SystemExit(9)
+                      report = json.loads(data)
+                      break
+              if not report or report.get("schema") != "gga-cache-cpu-preflight-v1":
+                  raise SystemExit(10)
+              rows = report.get("archive_candidates", [])
+              print("probe_manifest=" + json.dumps({
+                  "match": report.get("match") is True, "candidates":len(rows),
+                  "same_archive": sum(row.get("match") is True for row in rows),
+                  "read_sizes": [int(row.get("bytes_read",0)) for row in rows],
+                  "walk_truncated": report.get("walk_truncated") is True,
+              }))
+          PY
