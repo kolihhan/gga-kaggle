@@ -1,0 +1,50 @@
+name: GGA reconcile exact failed V1 stage and game receipts
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-v21-cp312-v1-error-readback-20261215.yml]
+permissions: {}
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+          timeout 80s python -u - <<'PY'
+          import json,re
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest,ApiGetKernelSessionStatusRequest,ApiListKernelSessionOutputRequest
+          slug="gga-v21-cp312-four-samples-20261215"
+          def req(cls):
+              q=cls()
+              q.user_name,q.kernel_slug,q.version_label="kolihhan",slug,"v1"
+              return q
+          with api.build_kaggle_client() as x:
+              k=x.kernels.kernels_api_client
+              m=k.get_kernel(req(ApiGetKernelRequest)).metadata
+              assert m.id==152180709 and m.current_version_number==1 and m.is_private
+              print("exact_identity_pass=true")
+              print("exact_state="+str(json.loads(k.get_kernel_session_status(req(ApiGetKernelSessionStatusRequest)).to_json()).get("status","")))
+              raw=json.loads(k.list_kernel_session_output(req(ApiListKernelSessionOutputRequest)).to_json())
+          patterns={"cp312_verified":"verified_pinned_cp312","cp312_missing":"exact_cp312_mount_missing_or_ambiguous","cp312_python_unusable":"assert _usable312(PY312)","missing_cache":"practice requires the pinned precompiled cache","missing_file":"FileNotFoundError","requirements_timeout":"TimeoutExpired","no_disk":"No space left on device","cold_lock":"installing Pennyroyal (offline)","warm_engine":"Matching offline bundle already installed","cache_extract":"extracting prebuilt SGLang","bad_import":"ModuleNotFoundError","chromium":"official Chromium setup failed","startup_budget":"model did not initialize within startup budget","game_time":"not enough wall time for remaining complete games","oom":"out of memory","syntax":"SyntaxError","type":"TypeError","assertion":"AssertionError","api":"AttributeError","permissions":"PermissionError","exit":"CalledProcessError","kaggle_runtime":"Session has failed"}
+          text=json.dumps(raw).replace('\\n','\n').replace('\\"','"')
+          for key,value in patterns.items():
+              # Require printed stage markers to occupy their own message; exception classes may be embedded.
+              if key=="cp312_verified":
+                  hit=any(line.strip().strip('" ,')==value for line in text.splitlines())
+              else:
+                  hit=value.lower() in text.lower()
+              if hit: print("failure_signal="+key)
+          for line in text.splitlines():
+              hit=re.search(r"(?:[A-Za-z]+Error|TimeoutExpired): ([a-z][a-z0-9_]{3,65})(?=[\\\"", ]*$)",line)
+              if hit: print("safe_exception_reason="+hit.group(1))
+              if "__main__" in line and "Game" in line: continue
+              for match in re.finditer(r'\{[^{}\n]{1,220}\}',line):
+                  try: row=json.loads(match[0])
+                  except ValueError: continue
+                  if row.get("game") in {"asteroid_capitalist","blarglike","cavebots","off_line"} and all(type(row.get(a)) in (float,int) for a in ("turns","refused","wall_seconds")):
+                      print("exact_game="+json.dumps({a:row[a] for a in ("game","turns","refused","wall_seconds")}))
+          PY
