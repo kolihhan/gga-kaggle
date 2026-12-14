@@ -1,0 +1,131 @@
+name: GGA private offline CPU qualification
+run-name: GGA CP312 offline mount, lock and SGLang import
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-cp312-wheelhouse-io-20261215.yml]
+permissions:
+  contents: read
+concurrency:
+  group: gga-cp312-wheelhouse-io-20261215
+  cancel-in-progress: false
+jobs:
+  validate:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Launch one offline private CPU consumer
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check --quiet kaggle==2.2.5
+          timeout 230s python -u - <<'PY'
+          import json, time
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import (
+              ApiGetKernelRequest, ApiGetKernelSessionStatusRequest,
+              ApiSaveKernelRequest, KernelExecutionType,
+          )
+          owner, slug = "kolihhan", "gga-cp312-wheelhouse-io-20261215"
+          target = owner + "/" + slug
+          nb = json.loads("{\"cells\":[{\"cell_type\":\"code\",\"execution_count\":null,\"metadata\":{},\"outputs\":[],\"source\":\"import hashlib, json, os, re, shutil, subprocess, tarfile, time, zipfile\\nfrom pathlib import Path\\nstart = time.monotonic()\\nvalues = {\\n    \\\"archive\\\": \\\"cpython-3.12.16+20261211-x86_64-unknown-linux-gnu-install_only.tar.gz\\\",\\n    \\\"python\\\": \\\"cd959f38722c05b785b263c2514ef9fae32ee0f216de415986e673d6af73dda7\\\",\\n    \\\"lock\\\": \\\"4b0ee12848c1e7c3a51b0819de3a1ae63a967313fd1f62b9e2ca6b9c82b8da02\\\",\\n    \\\"uv\\\": \\\"d0837cb0ec80f830198e4a0fe86385e2a8ba8846f066acd243a1c15f4d52ca74\\\",\\n}\\ndef digest(p):\\n    with p.open(\\\"rb\\\") as f:\\n        return hashlib.file_digest(f, \\\"sha256\\\").hexdigest()\\ndef one(paths, reason):\\n    items = list(paths)\\n    assert len(items) == 1, reason + \\\"_count_\\\" + str(len(items))\\n    return items[0]\\ndef marker(name, **fields):\\n    print(json.dumps(dict(stage=name, seconds=round(time.monotonic()-start,2), **fields), sort_keys=True), flush=True)\\nmarker(\\\"mount_check_begin\\\")\\ninputs = Path(\\\"/kaggle/input\\\")\\nstage = one(inputs.rglob(\\\"toolchain-manifest.json\\\"), \\\"stage_manifest\\\")\\na = json.loads(stage.read_text())\\narchive = stage.parent / values[\\\"archive\\\"]\\nassert a.get(\\\"stage_ok\\\") is True and a.get(\\\"archive\\\") == archive.name and a.get(\\\"sha256\\\") == values[\\\"python\\\"], \\\"manifest_mismatch\\\"\\nassert type(a.get(\\\"upstream_notice_count\\\")) is int and a[\\\"upstream_notice_count\\\"] > 0 and (stage.parent / \\\"UPSTREAM-NOTICES.txt\\\").stat().st_size > 0, \\\"notices_absent\\\"\\nassert a.get(\\\"bytes\\\") == archive.stat().st_size and digest(archive) == values[\\\"python\\\"], \\\"archive_hash_mismatch\\\"\\nmarker(\\\"stage_manifest_and_python_hash_ok\\\", notices=a[\\\"upstream_notice_count\\\"], bytes=a[\\\"bytes\\\"])\\nlock = one(inputs.rglob(\\\"requirements.lock\\\"), \\\"wheel_lock\\\")\\nwheels = lock.parent / \\\"wheels\\\"\\nuv_whl = one(wheels.glob(\\\"uv-0.12.20-*.whl\\\"), \\\"uv_wheel\\\")\\nsglang = one(wheels.glob(\\\"sglang-0.5.19+gd00d88efc8d6-*.whl\\\"), \\\"sglang_wheel\\\")\\nassert digest(lock) == values[\\\"lock\\\"] and digest(uv_whl) == values[\\\"uv\\\"], \\\"wheel_lock_or_uv_hash_mismatch\\\"\\n\\nimport sys,tempfile\\nfiles=list(wheels.glob(\\\"*.whl\\\"))\\nassert files and all(x.is_file() for x in files)\\nsizes=[(p.stat().st_size,p) for p in files]\\nsize,big=max(sizes,key=lambda t:t[0])\\nn=min(size,128*1024*1024)\\nassert n>=64*1024*1024\\nmarker(\\\"wheelhouse_io_begin\\\",count=len(sizes),total_bytes=sum(k for k,_ in sizes),sample_bytes=n)\\nsnippet=\\\"import sys,hashlib,time; from pathlib import Path; t=time.monotonic(); src=Path(sys.argv[1]); dst=Path(sys.argv[2]); n=int(sys.argv[3]); f=src.open('rb'); b=f.read(n); f.close(); assert len(b)==n; dst.write_bytes(b); s=time.monotonic(); a=hashlib.sha256(b).digest(); z=hashlib.file_digest(dst.open('rb'),'sha256').digest(); assert a==z; print(s-t,time.monotonic()-s)\\\"\\nwith tempfile.TemporaryDirectory() as work:\\n    try:\\n        out=subprocess.check_output([sys.executable,\\\"-c\\\",snippet,str(big),str(Path(work)/\\\"sample\\\"),str(n)],text=True,timeout=45)\\n    except subprocess.TimeoutExpired:\\n        marker(\\\"wheelhouse_io_timeout\\\",sample_bytes=n)\\n        raise\\n    copied,verified=map(float,out.split())\\n    result=dict(sample_bytes=n,copy_seconds=round(copied,3),hash_seconds=round(verified,3),mib_per_second=round(n/1048576/copied,2),wheelhouse_bytes=sum(k for k,_ in sizes))\\n    marker(\\\"wheelhouse_io_result\\\",**result)\\n    Path(\\\"/kaggle/working/wheelhouse-io.json\\\").write_text(json.dumps(result)+\\\"\\\\n\\\")\\n\"}],\"metadata\":{\"kernelspec\":{\"display_name\":\"Python 3\",\"language\":\"python\",\"name\":\"python3\"},\"language_info\":{\"name\":\"python\",\"version\":\"3\"}},\"nbformat\":4,\"nbformat_minor\":4}")
+          compile(nb['cells'][0]['source'], 'cp312-consumer.ipynb', 'exec')
+          def status_code(exc):
+              return (getattr(getattr(exc, "response", None), "status_code", None)
+                      or getattr(exc, "status_code", None) or getattr(exc, "status", None))
+          def select(cls, version=None):
+              r = cls()
+              r.user_name, r.kernel_slug = owner, slug
+              if version:
+                  r.version_label = version
+              return r
+          with api.build_kaggle_client() as x:
+              kernels = x.kernels.kernels_api_client
+              try:
+                  existing = kernels.get_kernel(select(ApiGetKernelRequest))
+              except Exception as e:
+                  code = status_code(e)
+                  print("target_lookup_http=" + str(code))
+                  if str(code) not in ("403", "404"):
+                      print("absence_not_proven_no_write")
+                      raise SystemExit(2)
+                  # The API can hide missing notebooks behind 403. Do not trust
+                  # that as absence: prove access to our old private control and
+                  # require the authenticated owned-catalog exact search to be empty.
+                  control = ApiGetKernelRequest()
+                  control.user_name = owner
+                  control.kernel_slug = "gga-v21-four-official-samples-20261214"
+                  control.version_label = "v1"
+                  try:
+                      m = kernels.get_kernel(control).metadata
+                      if int(m.id) != 151985371 or not m.is_private:
+                          raise ValueError("wrong_identity_control")
+                      mine = api.kernels_list(mine=True, search=slug, page_size=50)
+                  except Exception as err:
+                      print("owned_catalog_check_failed_no_write=" + type(err).__name__)
+                      raise SystemExit(2)
+                  if not isinstance(mine, (list,tuple)) or len(mine):
+                      print("owned_catalog_not_empty_no_write")
+                      raise SystemExit(2)
+                  print("owned_control_verified=true owned_target_catalog_empty=true")
+              else:
+                  print("target_lookup_returned_no_write")
+                  raise SystemExit(2)
+              stage = ApiGetKernelSessionStatusRequest()
+              stage.user_name = owner
+              stage.kernel_slug = "gga-cp312-public-toolchain-20261215"
+              stage.version_label = "v1"
+              assert str(json.loads(kernels.get_kernel_session_status(stage).to_json()).get("status","")).lower() in ("complete","completed","succeeded","success"), "upstream_v1_not_complete_no_write"
+              req = ApiSaveKernelRequest()
+              req.slug, req.new_title = target, "GGA CP312 Wheelhouse IO 20261215"
+              req.text = json.dumps(nb, ensure_ascii=False)
+              req.language, req.kernel_type = "python", "notebook"
+              req.enable_gpu, req.enable_tpu, req.enable_internet, req.is_private = False, False, False, True
+              req.session_timeout_seconds = 120
+              req.kernel_execution_type = KernelExecutionType.SAVE_AND_RUN_ALL
+              req.kernel_data_sources = ["kolihhan/gga-cp312-public-toolchain-20261215"]
+              req.dataset_data_sources = ["dfranzen/pennyroyal-v253/1"]
+              wire = json.loads(req.to_json())
+              assert wire.get("sessionTimeoutSeconds") == 120
+              assert all(not wire.get(k) for k in ("enableGpu","enableTpu"))
+              assert wire.get("isPrivate") is True and not wire.get("machineShape")
+              assert not wire.get("enableInternet")
+              assert not any((req.competition_data_sources, req.model_data_sources))
+              assert req.kernel_data_sources == ["kolihhan/gga-cp312-public-toolchain-20261215"]
+              assert req.dataset_data_sources == ["dfranzen/pennyroyal-v253/1"]
+              print("one_write_begin cpu=true private=true internet=false timeout_seconds=120 mounts=2", flush=True)
+              try:
+                  receipt = kernels.save_kernel(req)
+              except Exception as e:
+                  print("write_receipt_unknown_no_retry=" + type(e).__name__, flush=True)
+                  raise SystemExit(3)
+              a = json.loads(receipt.to_json())
+              flags = {k:bool(v) for k,v in a.items() if k.lower().startswith("invalid") or k.lower()=="error"}
+              print("write_response=" + json.dumps({"version":a.get("versionNumber"),"validation_flags":flags}))
+              if any(flags.values()):
+                  raise SystemExit(4)
+              last = ""
+              final = ""
+              for _ in range(15):
+                  try:
+                      res = kernels.get_kernel_session_status(select(ApiGetKernelSessionStatusRequest, "v1"))
+                      d = json.loads(res.to_json())
+                      state = str(d.get("status", "")).lower()
+                      if state != last:
+                          print("probe_status=" + state[:30])
+                          last = state
+                      if state in ("complete","completed","succeeded","success","error","failed","cancelled","canceled"):
+                          final = state
+                          break
+                  except Exception as e:
+                      print("observe_error_class=" + type(e).__name__)
+                  time.sleep(12)
+              if final not in ("complete","completed","succeeded","success"):
+                  print("terminal_or_pending=" + (final or last or "unknown"))
+                  raise SystemExit(5 if final else 0)
+          PY
