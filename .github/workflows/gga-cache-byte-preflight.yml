@@ -50,13 +50,27 @@ jobs:
                           and isinstance(s, str) and s.startswith("https://")), None)
               if not loc:
                   raise RuntimeError("public_download_url_absent")
-              host = urlsplit(loc).hostname or ""
-              if host != "storage.googleapis.com" and not host.endswith(".storage.googleapis.com"):
-                  print("unexpected_download_host")
-                  raise RuntimeError("unapproved_host")
-              # No token/header goes to the public signed URL. No redirects, no full archive download.
-              with requests.get(loc, headers={"Range": "bytes=0-4095","Accept-Encoding":"identity"},
-                                stream=True, timeout=(8, 18), allow_redirects=False) as part:
+              from urllib.parse import urljoin
+              headers = {"Range":"bytes=0-4095", "Accept-Encoding":"identity"}
+              def public_download(target):
+                  for n in range(4):
+                      u = urlsplit(target)
+                      host = u.hostname or ""
+                      kaggle = host in {"www.kaggle.com", "kaggle.com", "api.kaggle.com"}
+                      storage = host == "storage.googleapis.com" or host.endswith(".storage.googleapis.com")
+                      if u.scheme != "https" or u.username or u.password or not (kaggle or storage):
+                          if re.fullmatch(r"[a-zA-Z0-9.-]{1,100}", host):
+                              print("unrecognized_public_download_host=" + host)
+                          raise RuntimeError("unapproved_host")
+                      # Anonymous request: no Kaggle SDK/session, token, or auth header.
+                      response = requests.get(target, headers=headers, stream=True,
+                                              timeout=(8, 18), allow_redirects=False)
+                      if response.status_code not in {301,302,303,307,308}:
+                          return response
+                      with response:
+                          target = urljoin(target, response.headers.get("Location", ""))
+                  raise RuntimeError("too_many_redirects")
+              with public_download(loc) as part:
                   print("archive_http_status=" + str(part.status_code))
                   bound = re.fullmatch(r"bytes 0-(\d+)/(\d+)", part.headers.get("Content-Range", ""))
                   if part.status_code != 206 or bound is None or int(bound[1]) != 4095:
