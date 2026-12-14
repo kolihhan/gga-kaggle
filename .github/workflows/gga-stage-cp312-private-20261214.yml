@@ -1,0 +1,71 @@
+name: Stage only the pinned CPython toolchain privately (no run)
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [".github/workflows/gga-stage-cp312-private-20261214.yml"]
+permissions: {}
+concurrency:
+  group: gga-cp312-private-staging-20261214
+  cancel-in-progress: false
+jobs:
+  stage:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Verify public upstream bundle, collect notices (no credentials)
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir "$RUNNER_TEMP/gga-cp312"
+          cd "$RUNNER_TEMP/gga-cp312"
+          f='cpython-3.12.16+20261211-x86_64-unknown-linux-gnu-install_only.tar.gz'
+          curl -fLsS --max-time 45 --max-filesize 80000000 "https://github.com/astral-sh/python-build-standalone/releases/download/20261211/${f/+/%2B}" -o "$f"
+          echo "cd959f38722c05b785b263c2514ef9fae32ee0f216de415986e673d6af73dda7  $f" | sha256sum -c
+          curl -fLsS --max-time 25 --max-filesize 7000000 "https://codeload.github.com/astral-sh/python-build-standalone/tar.gz/refs/tags/20261211" -o "$RUNNER_TEMP/gga-upstream-src.tgz"
+          python3 - <<'PY'
+          import json, os, tarfile
+          from pathlib import Path, PurePosixPath
+          notices={}
+          with tarfile.open(Path(os.environ["RUNNER_TEMP"])/"gga-upstream-src.tgz","r:gz") as t:
+              for m in t:
+                  p=PurePosixPath(m.name)
+                  if len(p.parts)==2 and p.name.startswith("LICENSE") and m.isfile() and m.size<2_000_000:
+                      notices[p.name]=t.extractfile(m).read()
+          assert "LICENSE" in notices and "LICENSE.cpython.txt" in notices and len(notices)>=5
+          Path("UPSTREAM-LICENSES.txt").write_bytes(b"\n\n".join(k.encode()+b"\n"+v for k,v in sorted(notices.items())))
+          Path("README.txt").write_text("Unmodified public Astral CPython 3.12.16 20261211 for a private toolchain preflight only. No competition material. Original release: https://github.com/astral-sh/python-build-standalone/releases/tag/20261211 . Original licenses apply; see UPSTREAM-LICENSES.txt. SHA256: cd959f38722c05b785b263c2514ef9fae32ee0f216de415986e673d6af73dda7\n")
+          Path("dataset-metadata.json").write_text(json.dumps({"title":"GGA CP312 toolchain private 20261214","id":"kolihhan/gga-cp312-toolchain-private-20261214","licenses":[{"name":"other"}]}))
+          print("upstream_notices_count="+str(len(notices)))
+          PY
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Stage one private toolchain artifact, only if absent
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/gga-cp312"
+          export KAGGLE_CONFIG_DIR="$(mktemp -d)"
+          trap 'rm -rf "$KAGGLE_CONFIG_DIR"' EXIT
+          target="kolihhan/gga-cp312-toolchain-private-20261214"
+          if ! timeout 25s kaggle datasets list --mine --search gga-cp312-toolchain-private-20261214 --csv > "$RUNNER_TEMP/cp312-list.csv" 2>/dev/null; then
+            echo "catalog_unverified_no_write"; exit 2
+          fi
+          # Require a recognized empty listing; refuse any hit including a potential pagination or naming issue.
+          if ! python3 -c 'import csv,sys; rows=list(csv.reader(open(sys.argv[1]))); good=(len(rows)==1 and (not rows[0] or ("ref" in rows[0]) or "no datasets found" in rows[0][0].lower())); sys.exit(0 if good else 2)' "$RUNNER_TEMP/cp312-list.csv"; then
+            echo "catalog_not_empty_or_unrecognized_no_write"; exit 2
+          fi
+          echo "private_toolchain_write_begin=true"
+          # Official CLI creates privately by default. Never pass the public flag. No notebook or competition files.
+          if ! timeout 120s kaggle datasets create --path "$PWD" --dir-mode skip > "$RUNNER_TEMP/cp312-create.txt" 2>&1; then
+            echo "private_toolchain_receipt_unverified_do_not_retry"; exit 3
+          fi
+          if ! timeout 25s kaggle datasets files "$target" --csv > "$RUNNER_TEMP/cp312-files.csv" 2>/dev/null; then
+            echo "private_toolchain_readback_unverified_do_not_retry"; exit 4
+          fi
+          grep -q 'cpython-3.12.16' "$RUNNER_TEMP/cp312-files.csv"
+          grep -q 'UPSTREAM-LICENSES' "$RUNNER_TEMP/cp312-files.csv"
+          echo "private_toolchain_files_verified=true no_kernel_started=true"
