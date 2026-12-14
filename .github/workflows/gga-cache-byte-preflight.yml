@@ -1,0 +1,85 @@
+name: GGA public cache byte preflight
+run-name: GGA CPU preflight - pinned public cache V3
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-cache-byte-preflight.yml]
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Check exact public V3 archive header without starting Kaggle
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check --quiet kaggle==2.2.5
+          timeout 90s python -u - <<'PY'
+          import hashlib, io, json, os, re, tarfile
+          from urllib.parse import urlsplit
+          import requests
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiListKernelSessionOutputRequest
+          
+          filename = "sgl-intel-prebuilt.tar"
+          def objects(value):
+              if isinstance(value, dict):
+                  yield value
+                  for child in value.values():
+                      yield from objects(child)
+              elif isinstance(value, list):
+                  for child in value:
+                      yield from objects(child)
+
+          def check():
+              q = ApiListKernelSessionOutputRequest()
+              q.user_name, q.kernel_slug, q.version_label = "ozertuu", "gga-sglang-cache-builder", "v3"
+              with api.build_kaggle_client() as client:
+                  result = client.kernels.kernels_api_client.list_kernel_session_output(q)
+              parsed = json.loads(result.to_json())
+              entries = [o for o in objects(parsed) if any(
+                  isinstance(v, str) and k.lower() in {"name", "filename", "path", "filepath"}
+                  and v.rstrip("/").rsplit("/", 1)[-1] == filename for k, v in o.items())]
+              if len(entries) != 1:
+                  print("matching_public_file_entries=" + str(len(entries)))
+                  raise RuntimeError("expected_one_pinned_output")
+              entry = entries[0]
+              loc = next((s for k, s in entry.items() if "url" in k.lower()
+                          and isinstance(s, str) and s.startswith("https://")), None)
+              if not loc:
+                  raise RuntimeError("public_download_url_absent")
+              host = urlsplit(loc).hostname or ""
+              if host != "storage.googleapis.com" and not host.endswith(".storage.googleapis.com"):
+                  print("unexpected_download_host")
+                  raise RuntimeError("unapproved_host")
+              # No token/header goes to the public signed URL. No redirects, no full archive download.
+              with requests.get(loc, headers={"Range": "bytes=0-4095","Accept-Encoding":"identity"},
+                                stream=True, timeout=(8, 18), allow_redirects=False) as part:
+                  print("archive_http_status=" + str(part.status_code))
+                  bound = re.fullmatch(r"bytes 0-(\d+)/(\d+)", part.headers.get("Content-Range", ""))
+                  if part.status_code != 206 or bound is None or int(bound[1]) != 4095:
+                      raise RuntimeError("range_not_honored")
+                  data = part.raw.read(4096, decode_content=False)
+                  if len(data) != 4096:
+                      raise RuntimeError("short_range")
+                  with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+                      first = archive.next()
+                      if first is None or first.name.split("/",1)[0] not in {"venv", "cache"}:
+                          raise RuntimeError("unrecognized_archive_root")
+                  proof = {"public_cache_version": 3, "artifact": filename, "bytes_read": len(data),
+                           "archive_bytes": int(bound[2]), "initial_tar_header_valid": True,
+                           "prefix_sha256": hashlib.sha256(data).hexdigest(),
+                           "kaggle_candidate_mount_verified": False, "kaggle_run_launched": False}
+                  print(json.dumps(proof, sort_keys=True))
+                  with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                      f.write("Public Kaggle archive prefix passed. This does not verify a mount in the candidate notebook.\n")
+                      f.write("```json\n" + json.dumps(proof, indent=2, sort_keys=True) + "\n```\n")
+          try:
+              check()
+          except Exception as err:
+              # Do not include URLs, API bodies, headers, or credentials in logs.
+              print("preflight_error_class=" + type(err).__name__)
+              raise SystemExit(1)
+          PY
