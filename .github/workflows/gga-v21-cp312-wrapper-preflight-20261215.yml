@@ -1,0 +1,46 @@
+name: GGA V21 CP312 entrypoint static preflight
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-v21-cp312-wrapper-preflight-20261215.yml]
+permissions: {}
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$RUNNER_TEMP/gga-source"
+          cd "$RUNNER_TEMP/gga-source"
+          curl --disable --proto '=https' --tlsv1.2 --fail --silent --show-error --location --max-time 30 https://www.kaggle.com/kernels/scriptcontent/378721190/download -o source.ipynb
+          python - <<'PY'
+          import ast,hashlib,json,re
+          from pathlib import Path
+          b=Path("source.ipynb").read_bytes()
+          assert hashlib.sha256(b).hexdigest()=="489780498b9a9a18b378b7fa6b7325aae7647662e4d5d34b38a4d1364965186c"
+          nb=json.loads(b)
+          indices=[3,*range(4,20),32,33]
+          keep=[]
+          for i in indices:
+              c=nb["cells"][i]
+              if c["cell_type"]!="code":
+                  continue
+              s="".join(c["source"])
+              if s.startswith("%%writefile "):
+                  target,s=s.split("\n",1)
+                  target=target.split(" ",1)[1].strip()
+                  assert re.fullmatch(r"[a-zA-Z0-9_./-]+",target)
+                  kind="file"
+              else:
+                  kind="exec"
+              t=ast.parse(s)
+              names=sorted({n.id for n in ast.walk(t) if isinstance(n,ast.Name) and n.id in {"sys","subprocess","get_ipython","pip","uv","chromium","MANAGER","Agent","GGAInferenceServer"}})
+              flags=sorted(word for word in ("requirements.lock","site-packages","sglang","3.12","pip install","solvers.dispatch") if word in s)
+              assert "solvers.dispatch" not in flags
+              print("cell",i,kind,"symbols",",".join(names),"flags",",".join(flags))
+              keep.append(i)
+          assert 19 in keep and 33 in keep
+          print("v21_generic_static_cell_count="+str(len(keep)))
+          PY
