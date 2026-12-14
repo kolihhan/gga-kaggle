@@ -1,0 +1,60 @@
+name: GGA pin exact shim V1 first failing stage
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-v21-cp312-shim-exception-20261215.yml]
+permissions: {}
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+          timeout 80s python -u - <<'PY'
+          import json,re
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest,ApiGetKernelSessionStatusRequest,ApiListKernelSessionOutputRequest
+          slug="gga-v21-cp312-shim-four-20261215"
+          def req(cls):
+              q=cls()
+              q.user_name,q.kernel_slug,q.version_label="kolihhan",slug,"v1"
+              return q
+          with api.build_kaggle_client() as x:
+              k=x.kernels.kernels_api_client
+              m=k.get_kernel(req(ApiGetKernelRequest)).metadata
+              assert m.id==152207358 and m.current_version_number==1 and m.is_private and not m.enable_internet
+              print("exact_identity_pass=true")
+              print("exact_state="+str(json.loads(k.get_kernel_session_status(req(ApiGetKernelSessionStatusRequest)).to_json()).get("status","")))
+              raw=json.loads(k.list_kernel_session_output(req(ApiListKernelSessionOutputRequest)).to_json())
+          def walk(x):
+              if isinstance(x, list):
+                  for v in x: yield from walk(v)
+              elif isinstance(x, dict):
+                  for v in x.values(): yield from walk(v)
+              elif isinstance(x,str):
+                  yield x
+          s="\n".join(walk(raw.get("log",""))).replace(r'\r','').replace(r'\n','\n').replace(r'\"','"')
+          s=re.sub(r'\x1b\[[0-9;]*m|\\u001b\[[0-9;]*m','',s)
+          flags={
+              "browser_failed":"official Chromium setup failed","model_not_ready":"model did not initialize within startup budget",
+              "empty_game":"no actual callbacks for","remaining_budget":"not enough wall time for remaining complete games",
+              "wrong_arm":"practice only: refuses competition reruns","stale_cache_guard":"practice requires the pinned precompiled cache",
+              "network":"network is unreachable","gpu_missing":"no cuda gpus are available",
+              "kaggle_interval":"time limit exceeded","broken_pipe":"broken pipe","no_space":"no space left on device",
+              "browser_driver":"playwright","server_spawn":"sglang.launch_server","solver_callback":"agent.step",
+              "prelude_cp312":"verified_pinned_cp312","gateway":"run_local_gateway","shim":"official_agent_shim_verified"
+          }
+          for tag,value in flags.items():
+              if value.lower() in s.lower(): print("known_stage="+tag)
+          for line in s.splitlines():
+              m=re.search(r'^\s*(RuntimeError|TimeoutError|CalledProcessError|ValueError|Exception|OSError):\s*(.*)$',line)
+              if m:
+                  msg=m[2].lower()
+                  tags=[tag for tag,v in flags.items() if v.lower() in msg]
+                  print("trace_exception="+m[1]+":"+("+".join(tags) or "unclassified"))
+              m=re.search(r'^ *(?:Input )?(?:In\[\d+\]|Cell In\[\d+\]), line (\d{1,4})',line)
+              if m: print("trace_cell_line="+m[1])
+          PY
