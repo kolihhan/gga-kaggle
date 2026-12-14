@@ -1,0 +1,45 @@
+name: GGA offline wheel manifest preflight
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [".github/workflows/gga-wheel-census-20261214.yml"]
+permissions: {}
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Verify public version and whether it ships a vLLM wheel
+        run: |
+          python3 - <<'PY'
+          import json, re, urllib.parse, urllib.request
+          root = "https://www.kaggle.com/api/v1/datasets/"
+          source = "dfranzen/pennyroyal-v253"
+          def read(route):
+              with urllib.request.urlopen(root + route, timeout=18) as r:
+                  data = r.read(2500001)
+              assert len(data) < 2500001
+              return json.loads(data)
+          meta = read("view/" + source)
+          v = meta.get("currentVersionNumber")
+          assert isinstance(v, int) and v > 0
+          page, files, complete = "", [], False
+          for i in range(10):
+              q = {"datasetVersionNumber": v,"pageSize":200}
+              if page:
+                  q["pageToken"] = page
+              d = read("list/" + source + "?" + urllib.parse.urlencode(q))
+              assert not d.get("errorMessage")
+              files.extend(x["name"] for x in d["datasetFiles"])
+              page = d.get("nextPageTokenNullable") or d.get("nextPageToken")
+              if not page:
+                  complete = True
+                  break
+          assert files
+          wheels = [p for p in files if p.endswith(".whl")]
+          print(f"source={source} version={v} files={len(files)} wheels={len(wheels)} complete={complete}")
+          for pkg in ("vllm","sglang","transformers","auto_round","compressed_tensors","torch","triton"):
+              matches = [p.rsplit("/",1)[-1] for p in wheels if p.rsplit("/",1)[-1].lower().startswith(pkg+"-")]
+              print(pkg, matches[:12], "count=",len(matches))
+          print("archives", [p for p in files if re.search(r"\.(tar|zip|tgz|tar\.gz|tar\.zst)$",p)][:20])
+          PY
