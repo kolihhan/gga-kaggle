@@ -1,0 +1,68 @@
+name: GGA V21 offline uv and wheelhouse budget
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/gga-v21-offline-uv-20261214.yml']
+permissions: {}
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Reproduce the native offline uv venv stage against the pinned wheelhouse
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          f='cpython-3.12.16+20261211-x86_64-unknown-linux-gnu-install_only.tar.gz'
+          curl -fsSL --max-time 35 "https://github.com/astral-sh/python-build-standalone/releases/download/20261211/${f/+/%2B}" -o "$f"
+          echo "cd959f38722c05b785b263c2514ef9fae32ee0f216de415986e673d6af73dda7  $f" | sha256sum -c
+          tar xzf "$f"
+          python3 - <<'PY'
+          import hashlib, io, json, os, pathlib, subprocess, time, urllib.parse as u, urllib.request as q, zipfile
+          root="https://www.kaggle.com/api/v1/datasets/"
+          slug="dfranzen/pennyroyal-v253"
+          def grab(url,cap):
+              with q.urlopen(url,timeout=15) as r:
+                  x=r.read(cap+1)
+              assert len(x)<=cap
+              return x
+          params={"datasetVersionNumber":1,"pageSize":200}
+          files=[]
+          for _ in range(5):
+              j=json.loads(grab(root+"list/"+slug+"?"+u.urlencode(params),2_000_000))
+              files+=j["datasetFiles"]
+              nxt=j.get("nextPageTokenNullable") or j.get("nextPageToken")
+              if not nxt: break
+              params["pageToken"]=nxt
+          else: raise RuntimeError("manifest pagination incomplete")
+          idx={f["name"]:f["totalBytes"] for f in files}
+          uv,=[n for n in idx if pathlib.PurePosixPath(n).name.startswith("uv-0.12.20-") and n.endswith(".whl")]
+          print("manifest_files",len(idx),"wheelhouse_bytes",sum(idx.values()),"uv_asset",uv,"lock_bytes",idx["requirements.lock"],flush=True)
+          def asset(name):
+              assert idx[name]<60_000_000
+              raw=grab(root+"download/"+slug+"/"+u.quote(name,safe="")+"?datasetVersionNumber=1",idx[name]+2_000_000)
+              if len(raw)!=idx[name]:
+                  with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                      member,=[i for i in z.infolist() if not i.is_dir() and pathlib.PurePosixPath(i.filename).name==pathlib.PurePosixPath(name).name]
+                      assert member.file_size==idx[name]
+                      raw=z.read(member)
+              print("downloaded",name,len(raw),hashlib.sha256(raw).hexdigest(),flush=True)
+              return raw
+          lock=asset("requirements.lock")
+          lock.decode("utf8")
+          with zipfile.ZipFile(io.BytesIO(asset(uv))) as z:
+              b,=[n for n in z.namelist() if pathlib.PurePosixPath(n).name=="uv" and not n.endswith("/")]
+              exe=z.read(b)
+          assert exe.startswith(bytes.fromhex("7f454c46"))
+          p=pathlib.Path("uv-v21").resolve()
+          p.write_bytes(exe)
+          p.chmod(0o755)
+          env={k:v for k,v in os.environ.items() if k in {"PATH","HOME","LANG"}}
+          env.update(UV_OFFLINE="1",UV_PYTHON_DOWNLOADS="never",PYTHONNOUSERSITE="1")
+          start=time.monotonic()
+          subprocess.run([str(p),"venv","--python",str(pathlib.Path("python/bin/python3.12").resolve()),"v21-venv"],env=env,check=True,timeout=10)
+          subprocess.run(["v21-venv/bin/python","-I","-c","import sys; assert sys.version_info[:2] == (3,12)"],env=env,check=True,timeout=5)
+          print("offline_uv_creation_seconds",round(time.monotonic()-start,3))
+          print("GO only to exact full-wheelhouse mount/install test; model and game were not started.")
+          PY
