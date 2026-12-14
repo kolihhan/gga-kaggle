@@ -1,0 +1,26 @@
+name: GGA verify pinned public cache exact archive filename
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-v21-pinned-cache-filename-20261215.yml]
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: |
+          timeout 40s python -u - <<'PY'
+          import json,re,urllib.request,urllib.parse
+          url="https://api.kaggle.com/v1/kernels.KernelsApiService/ListKernelSessionOutput"
+          q={"userName":"ozertuu","kernelSlug":"gga-sglang-cache-builder","versionLabel":"v3","pageSize":30}
+          req=urllib.request.Request(url,json.dumps(q).encode(),{"Content-Type":"application/json"})
+          with urllib.request.urlopen(req,timeout=23) as r: d=json.loads(r.read(2_000_000))
+          for x in d.get("files",[]):
+              path=urllib.parse.unquote(urllib.parse.urlsplit(x.get("url","")).path)
+              if not path.startswith("/kf/374134198/"): continue
+              names=[x.get(k,"") for k in ("fileName","name","path")]+[path.rsplit("/",1)[-1]]
+              for name in sorted({str(n).split("/")[-1] for n in names}):
+                  if re.fullmatch(r"sgl-intel-prebuilt\.tar(?:\.zst|\.gz)?",name):
+                      print("pinned_cache_basename="+name)
+          PY
