@@ -59,9 +59,28 @@ jobs:
               except Exception as e:
                   code = status_code(e)
                   print("target_lookup_http=" + str(code))
-                  if str(code) != "404":
+                  if str(code) not in ("403", "404"):
                       print("absence_not_proven_no_write")
                       raise SystemExit(2)
+                  # The API can hide missing notebooks behind 403. Do not trust
+                  # that as absence: prove access to our old private control and
+                  # require the authenticated owned-catalog exact search to be empty.
+                  control = ApiGetKernelRequest()
+                  control.user_name = owner
+                  control.kernel_slug = "gga-v21-four-official-samples-20261214"
+                  control.version_label = "v1"
+                  try:
+                      m = kernels.get_kernel(control).metadata
+                      if int(m.id) != 151985371 or not m.is_private:
+                          raise ValueError("wrong_identity_control")
+                      mine = api.kernels_list(mine=True, search=slug, page_size=50)
+                  except Exception as err:
+                      print("owned_catalog_check_failed_no_write=" + type(err).__name__)
+                      raise SystemExit(2)
+                  if not isinstance(mine, (list,tuple)) or len(mine):
+                      print("owned_catalog_not_empty_no_write")
+                      raise SystemExit(2)
+                  print("owned_control_verified=true owned_target_catalog_empty=true")
               else:
                   print("target_lookup_returned_no_write")
                   raise SystemExit(2)
