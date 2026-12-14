@@ -7,6 +7,8 @@
 - **What the comparison resolved:** upstream notebook V3 (storage version `374134198`) lists the exact `.tar` output. [Saved-metadata comparison](https://github.com/kolihhan/gga-kaggle/actions/runs/49209402936/job/151385298910): private V1 and reference V21 both list the same bare upstream notebook slug. [Official CLI metadata documentation](https://github.com/Kaggle/kaggle-cli/blob/main/docs/kernels_metadata.md) specifies the bare slug format; neither the recorded source string nor the output listing proves the candidate runtime mounted that artifact. Do not relabel as an extension mismatch or assume the V3 pin was dropped.
 - **Next decision:** if a candidate-environment manifest proves the intended archive is present and readable, preserve its path/version evidence and review the smallest dependency fix; otherwise do not request another GPU. A/A and one generic matched change across all four official samples remain unexecuted. A smoke test or output listing is not a leaderboard score.
 
+**13:00 MYT — alternate way to resolve the exact dependency.** [KaggleHub's official notebook-output resolver](https://github.com/Kaggle/kagglehub/blob/main/src/kagglehub/kaggle_cache_resolver.py#L1347-L1478) sends an explicit `VersionNumber` for a versioned notebook handle and uses the backend's returned `mountSlug`, unlike the bare reference exposed by `GetKernel`. Its wait for a missing mount has no end-to-end timeout; any future test must be bounded independently, CPU-only, offline, and check the exact file before importing the model. This is a documented alternative to test, **not** proof that the failed V1 mounted it or that the alternate route works. No run was launched.
+
 ---
 
 ## Historical setup record · 2026-12-09
