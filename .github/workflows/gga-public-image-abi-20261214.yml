@@ -1,0 +1,39 @@
+name: GGA public image ABI preflight
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [".github/workflows/gga-public-image-abi-20261214.yml"]
+permissions: {}
+jobs:
+  config:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Read exact image config only (no layers or credentials)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, re, subprocess
+          refs = {
+              "cpu": "gcr.io/kaggle-images/python@sha256:56c1f98551eec88f416cac2c5fa0a2555d4ff0e3723c9a7d08503503d2b9d7ce",
+              "gpu": "gcr.io/kaggle-private-byod/python@sha256:151618ddd491958a87b4badd21e5e9fb646f408ad4582dcdde1c331f53864d71",
+          }
+          for kind,ref in refs.items():
+              try:
+                  p=subprocess.run(["docker","buildx","imagetools","inspect","--format","{{json .Image}}",ref],capture_output=True,text=True,timeout=35)
+              except subprocess.TimeoutExpired:
+                  print(kind+" config_unavailable=timeout",flush=True)
+                  continue
+              if p.returncode:
+                  label="restricted" if any(s in p.stderr.lower() for s in ("401","403","denied","unauthorized")) else "tool_or_registry"
+                  print(kind+" config_unavailable="+label,flush=True)
+                  continue
+              try:
+                  row=json.loads(p.stdout)
+                  values=[v.split("=",1)[1] for v in row.get("config",{}).get("Env",[]) if re.fullmatch(r"PYTHON_VERSION=[0-9]+\.[0-9]+\.[0-9]+",v)]
+              except (ValueError,TypeError,AttributeError):
+                  values=[]
+              print(kind+" python_version="+(values[0] if len(values)==1 else "undetermined"),flush=True)
+          print("config_only=true notebook_started=false",flush=True)
+          PY
