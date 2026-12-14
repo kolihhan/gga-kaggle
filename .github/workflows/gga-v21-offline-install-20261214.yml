@@ -1,0 +1,74 @@
+name: GGA V21 bounded exact offline install
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/gga-v21-offline-install-20261214.yml']
+permissions: {}
+concurrency:
+  group: gga-v21-offline-install-20261214
+  cancel-in-progress: false
+jobs:
+  install:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - shell: bash
+        name: Measure full version-pinned install with no model
+        run: |
+          set -euo pipefail
+          # Decision: on the CPU runner, full lock install + SGLang reinstall
+          # completing under 240 seconds validates only the model-free install path.
+          # If it errors or breaches time/space, record the exact stage, don't retry the full transfer.
+          cd "$RUNNER_TEMP"
+          test "$(df --output=avail -B1 . | tail -1)" -ge 16500000000 || { echo 'STOP runner_disk_preflight'; exit 1; }
+          f='cpython-3.12.16+20261211-x86_64-unknown-linux-gnu-install_only.tar.gz'
+          curl -fLsS --max-time 35 "https://github.com/astral-sh/python-build-standalone/releases/download/20261211/${f/+/%2B}" -o "$f"
+          echo "cd959f38722c05b785b263c2514ef9fae32ee0f216de415986e673d6af73dda7  $f" | sha256sum -c
+          tar xzf "$f"; rm -- "$f"
+          echo '[GGA18] dataset transfer start'
+          curl -fLsS --max-time 230 --max-filesize 6800000000 -o bundle.zip -w 'archive_bytes=%{size_download} duration=%{time_total}\n' 'https://www.kaggle.com/api/v1/datasets/download/dfranzen/pennyroyal-v253?datasetVersionNumber=1'
+          python3 - <<'PY'
+          import pathlib as p, zipfile, stat
+          out=p.Path("bundle").resolve()
+          with zipfile.ZipFile("bundle.zip") as z:
+              zz=[i for i in z.infolist() if not i.is_dir()]
+              assert len(zz)==211 and sum(i.file_size for i in zz)==6701704375, "bundle does not match the v1 public census"
+              assert all(not p.PurePosixPath(i.filename).is_absolute() and ".." not in p.PurePosixPath(i.filename).parts and not stat.S_ISLNK(i.external_attr>>16) for i in zz)
+              print("[GGA18] manifest validated",flush=True)
+              z.extractall(out)
+          p.Path("bundle.zip").unlink()
+          PY
+          lock=$(find bundle -type f -name requirements.lock)
+          wheels="$(dirname "$lock")/wheels"
+          uv_wheel=$(find "$wheels" -maxdepth 1 -name 'uv-0.12.20-*.whl')
+          sglang=$(find "$wheels" -maxdepth 1 -name 'sglang-0.5.19+gd00d88efc8d6-*.whl')
+          echo "4b0ee12848c1e7c3a51b0819de3a1ae63a967313fd1f62b9e2ca6b9c82b8da02  $lock" | sha256sum -c
+          echo "d0837cb0ec80f830198e4a0fe86385e2a8ba8846f066acd243a1c15f4d52ca74  $uv_wheel" | sha256sum -c
+          python3 - "$uv_wheel" <<'PY'
+          import os, pathlib, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              m,=[x for x in z.namelist() if pathlib.PurePosixPath(x).name=="uv" and not x.endswith("/")]
+              binary=z.read(m)
+          assert binary.startswith(bytes.fromhex("7f454c46"))
+          pathlib.Path("uv-v21").write_bytes(binary)
+          os.chmod("uv-v21",0o755)
+          PY
+          export UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never PYTHONNOUSERSITE=1
+          unset PYTHONPATH
+          timeout 10 ./uv-v21 venv --python "$PWD/python/bin/python3.12" v21
+          # Fail closed on requirements URLs, source paths, indexes or pip directives.
+          python3 - "$lock" <<'PY'
+          import pathlib,re,sys
+          lines=[l.partition("#")[0].strip() for l in pathlib.Path(sys.argv[1]).read_text().splitlines()]
+          assert all(not l or re.fullmatch(r"[A-Za-z0-9_.-]+(?:\[[A-Za-z0-9_,.-]+\])?==[A-Za-z0-9_.+!-]+",l) for l in lines), "non-simple requirements; review before retry"
+          PY
+          echo '[GGA18] offline install start'
+          export LOCK_FILE="$lock" WHEEL_DIR="$wheels" SGL_WHEEL="$sglang"
+          /usr/bin/time -f '[GGA18] full_offline_install_seconds=%e' timeout 240 bash -euc '
+             ./uv-v21 pip install --python v21/bin/python --no-index --find-links "$WHEEL_DIR" -r "$LOCK_FILE"
+             ./uv-v21 pip install --python v21/bin/python --no-index --find-links "$WHEEL_DIR" --reinstall --no-deps "$SGL_WHEEL"
+          '
+          test -x v21/bin/sglang
+          test -f v21/lib/python3.12/site-packages/nvidia/cu13/bin/nvcc
+          echo '[GGA18] GO component installation only; no CUDA execution, model, game or score.'
