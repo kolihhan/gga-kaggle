@@ -1,0 +1,97 @@
+name: GGA V21 verified CP312 package preflight
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-v21-cp312-package-20261215.yml]
+permissions: {}
+concurrency:
+  group: gga-v21-cp312-package-20261215
+  cancel-in-progress: false
+jobs:
+  practice:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Reconstruct and verify approved notebook from pinned public V21
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga-approved-run"
+          mkdir -m 700 "$root"
+          cd "$root"
+          curl --disable --proto '=https' --tlsv1.2 --fail --silent --show-error --location --max-time 30 https://www.kaggle.com/kernels/scriptcontent/378721190/download -o source.ipynb
+          cat > rebuild.py <<'PY'
+          import ast, hashlib, json, pathlib
+          p = pathlib.Path('source.ipynb')
+          assert hashlib.sha256(p.read_bytes()).hexdigest() == '489780498b9a9a18b378b7fa6b7325aae7647662e4d5d34b38a4d1364965186c'
+          nb = json.loads(p.read_text())
+          cells = nb['cells']
+          src = lambda c: ''.join(c['source'])
+          assert src(cells[19]).startswith('MODEL_AGENT = QwenAgent')
+          assert 'class Agent(TwoTierAgent)' in src(cells[19])
+          assert 'from solvers.dispatch' in src(cells[31])
+          assert 'GGAInferenceServer().run()' in src(cells[33])
+          assert 'from __main__ import Agent' in src(cells[33])
+          # Leave the exact existing fallback and the official entry point untouched.
+          note = {'cell_type': 'markdown','metadata': {}, 'source': [
+          '# GGA V21 generic-only baseline (unscored)\n',
+          'Source: Ozertuu, GGA Agent 0.429+ V21, Apache-2.0, Kaggle scriptVersionId=378721190. Original code includes the credited QwenFN model stack and its upstream attributions.\n',
+          'Change: remove all four scripted practice solvers and their dispatch. The existing generic fallback runs on every game. Not the scored V21 configuration.\n']}
+          nb['cells'] = [note, *[cells[i] for i in [3,*range(4,20),32,33]]]
+          count = 0
+          for cell in nb['cells']:
+              if cell['cell_type'] != 'code':
+                  continue
+              cell['outputs'], cell['execution_count'] = [], None
+              s = src(cell)
+              if s.startswith('%%writefile '):
+                  s = s.split('\n', 1)[1]
+              ast.parse(s)
+              assert 'solvers.dispatch' not in s and '/working/solvers' not in s
+              count += 1
+          nb['metadata'].pop('papermill',None)
+          # The download flags are inconsistent (accelerator set, isGpuEnabled false).
+          # Keep asset revisions/image fixed and explicitly enable the required hardware.
+          kg = nb['metadata']['kaggle']
+          assert kg['accelerator'] == 'nvidiaRtxPro6000' and not kg['isInternetEnabled']
+          kg['isGpuEnabled'] = True
+          out = pathlib.Path('gga-v21-generic-only.ipynb')
+          out.write_text(json.dumps(nb, ensure_ascii=False, indent=1) + '\n')
+          again = json.loads(out.read_text())
+          assert again['metadata']['kaggle']['dataSources'] == json.loads(p.read_text())['metadata']['kaggle']['dataSources']
+          assert all(not c.get('outputs') for c in again['cells'])
+          assert sum(src(c).count('class Agent(TwoTierAgent)') for c in again['cells']) == 1
+          print('Parsed Python cells:',count)
+          print('Unchanged generic and server entry point; no sample solver writes/imports.')
+          print('SHA-256', hashlib.sha256(out.read_bytes()).hexdigest())
+          
+          source = bytes(out.read_bytes())
+          assert hashlib.sha256(source).hexdigest()=="fd3ffb6f32e7e93a091176e6c5a5b443cf289651f1ac5596dee83a72ce6e407a"
+          def make_cell(src):
+              return dict(cell_type="code",metadata={},source=src.splitlines(keepends=True),outputs=[],execution_count=None)
+          nb['cells'].insert(1,make_cell("import os\nimport time as practice_clock\nfrom pathlib import Path\nif os.environ.get('KAGGLE_IS_COMPETITION_RERUN'):\n    raise RuntimeError('practice only: refuses competition reruns')\nif not any(p.is_file() for p in Path('/kaggle/input').rglob('sgl-intel-prebuilt.tar')):\n    raise RuntimeError('practice requires the pinned precompiled cache')\npractice_started = practice_clock.monotonic()\n"))
+          nb['cells'][-1]=make_cell("import json\nfrom gga.game import Game\nGAMES = ('asteroid_capitalist', 'blarglike', 'cavebots', 'off_line')\nGAME_SECONDS = 600\nSTARTUP_LIMIT_S = 810\nORCHESTRATION_RESERVE_S = 120\nSESSION_LIMIT_S = 3600\n\ndef practice(game_class, agent, clock, started, emit):\n    results = []\n    for i, name in enumerate(GAMES):\n        if SESSION_LIMIT_S - (clock() - started) < GAME_SECONDS * (len(GAMES)-i) + ORCHESTRATION_RESERVE_S:\n            raise TimeoutError('not enough wall time for remaining complete games')\n        t = clock()\n        game = game_class(name, video_dir='/kaggle/working')\n        turns = refused = 0\n        try:\n            game.initialize({'minutes': GAME_SECONDS/60})\n            tools = game.tools()\n            while not game.is_terminal():\n                obs = game.get_observation()\n                a = agent.step(obs, tools)\n                result = game.handle_tool(a.tool, a.params)\n                turns += 1\n                refused += int(not result['ok'] and not game.is_terminal())\n        finally:\n            game.stop()\n        result = dict(game=name, turns=turns, refused=refused, wall_seconds=round(clock()-t,3))\n        if not turns:\n            raise RuntimeError(f'no actual callbacks for {name}')\n        emit(result)\n        results.append(result)\n    return results\n\n\nif chromium.wait(timeout=max(1, STARTUP_LIMIT_S-(practice_clock.monotonic()-practice_started))):\n    raise RuntimeError('official Chromium setup failed')\nif not MANAGER.wait_until(SERVE_AT_S):\n    raise RuntimeError('model did not initialize within startup budget')\npractice(Game, Agent(), practice_clock.monotonic, practice_started,\n         lambda row: print(json.dumps(row), flush=True))\n")
+          final=pathlib.Path("approved.ipynb")
+          final.write_text(json.dumps(nb,ensure_ascii=False,indent=1)+'\n',encoding='utf-8')
+          assert hashlib.sha256(final.read_bytes()).hexdigest()=="f4ad3aa949f427778c9e144c232fa97308d973e638e2f7505061d0852d810519"
+          print("approved_notebook_sha256_verified=true")
+          ix=next(i for i,c in enumerate(nb["cells"]) if "PY312 = find_python312()" in src(c))
+          original=src(nb["cells"][ix])
+          before="        run(install + [\"-r\", str(LOCK)], env=install_env)"
+          after="        assert sha256(LOCK) == \"4b0ee12848c1e7c3a51b0819de3a1ae63a967313fd1f62b9e2ca6b9c82b8da02\"\n        assert sha256(uv_wheels[0]) == \"d0837cb0ec80f830198e4a0fe86385e2a8ba8846f066acd243a1c15f4d52ca74\"\n        srcs = sorted(WHEELS.glob(\"*.whl\"))\n        need = sum(p.stat().st_size for p in srcs)\n        assert need == 6701494157 and shutil.disk_usage(PREFIX).free >= need + 10_000_000_000\n        local = Path(PREFIX) / \"wheel-scratch\"\n        local.mkdir()\n        copy = \"import pathlib,shutil,sys; a,b=map(pathlib.Path,sys.argv[1:]); [shutil.copyfile(p,b/p.name) for p in sorted(a.glob('*.whl'))]\"\n        subprocess.run([PY312, \"-c\", copy, str(WHEELS), str(local)], check=True, timeout=150)\n        assert {p.name:p.stat().st_size for p in srcs} == {p.name:p.stat().st_size for p in local.glob(\"*.whl\")}\n        install[-1] = str(local)\n        wheel = local / wheel.name\n        subprocess.run(install + [\"--no-deps\", \"-r\", str(LOCK)], check=True, env=install_env, timeout=510)"
+          assert original.count(before)==1 and original.count("PY312 = find_python312()")==1
+          expected='PY312 = find_python312()'
+          selected='PY312 = "/tmp/py312/python/bin/python3.12"\nassert _usable312(PY312)'
+          patched=original.replace(expected,selected,1).replace(before,after,1)
+          ast.parse(patched)
+          assert patched.replace(selected,expected,1).replace(after,before,1)==original
+          nb["cells"][ix]["source"]=patched.splitlines(keepends=True)
+          prep="import hashlib, tarfile, subprocess\nfrom pathlib import Path\na=list(Path(\"/kaggle/input\").rglob(\"cpython-3.12.16+20261211-x86_64-unknown-linux-gnu-install_only.tar.gz\"))\nassert len(a)==1 and a[0].stat().st_size==59874132, \"exact_cp312_mount_missing_or_ambiguous\"\nwith a[0].open(\"rb\") as f:\n    assert hashlib.file_digest(f,\"sha256\").hexdigest()==\"cd959f38722c05b785b263c2514ef9fae32ee0f216de415986e673d6af73dda7\"\nassert (a[0].parent/\"UPSTREAM-NOTICES.txt\").stat().st_size>0\ndest=Path(\"/tmp/py312\")\ndest.mkdir(exist_ok=False)\nwith tarfile.open(a[0],\"r:gz\") as tf:\n    tf.extractall(dest,filter=\"data\")\nexe=dest/\"python/bin/python3.12\"\nassert subprocess.check_output([str(exe),\"--version\"],text=True,timeout=10).strip()==\"Python 3.12.16\"\nprint(\"verified_pinned_cp312\",flush=True)\n"
+          ast.parse(prep)
+          nb["cells"][1]["source"] += prep.splitlines(keepends=True)
+          final.write_text(json.dumps(nb,ensure_ascii=False,indent=1)+'\n',encoding='utf-8')
+          print("cp312_practice_notebook_sha256="+hashlib.sha256(final.read_bytes()).hexdigest())
+          print("runtime_only_patch_verified=true")
+          PY
+          python rebuild.py
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
