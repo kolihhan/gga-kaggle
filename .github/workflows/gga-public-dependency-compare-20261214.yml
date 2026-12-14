@@ -1,0 +1,46 @@
+name: GGA public dependency comparison
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-public-dependency-compare-20261214.yml]
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare exact public notebook versions without executing them
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, json, re
+          from urllib.request import urlopen
+          tests = (
+              ("v21", 378721190, "ozertuu"),
+              ("coach_v1", 376370188, "kindasomethin"),
+              ("organizer_v4", 371132987, "martynaplomecka"),
+          )
+          for name, version, owner in tests:
+              try:
+                  with urlopen(f"https://www.kaggle.com/kernels/scriptcontent/{version}/download", timeout=15) as res:
+                      if not res.geturl().startswith(("https://www.kaggle.com/", "https://storage.googleapis.com/", "https://www.kaggleusercontent.com/")):
+                          raise ValueError("unexpected_download_origin")
+                      raw = res.read(2000001)
+                  if len(raw) > 2000000:
+                      raise ValueError("too_large")
+                  nb = json.loads(raw)
+                  if not isinstance(nb, dict) or not isinstance(nb.get("cells"), list):
+                      raise ValueError("not_notebook")
+                  cells = ["".join(c["source"]) for c in nb["cells"] if c.get("cell_type") == "code"]
+                  code = "\n".join(cells)
+                  kws = ("sgl-intel-prebuilt.tar", "gga-sglang-cache-builder", "sglang", "vllm", "transformers", "pip install", "asteroid_capitalist", "blarglike", "cavebots", "off_line")
+                  print(json.dumps(dict(name=name, version=version, bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest(),
+                      cells=len(cells), markers={k:code.lower().count(k) for k in kws},
+                      imports=[p for p in ["sglang","vllm","transformers"] if re.search(r"(?m)^\s*(?:from|import)\s+" + p + r"\b",code)],
+                      old_cache_lines=[i for i,c in enumerate(cells) if "sgl-intel-prebuilt.tar" in c.lower()],
+                      game_names_in_cells={k:[i for i,c in enumerate(cells) if k in c.lower()] for k in kws[-4:]},
+                      official_gateway=("kaggle_evaluation" in code or "kaggle_environments" in code),
+                      public_source_only=True)))
+              except Exception as e:
+                  print(json.dumps(dict(name=name, version=version, failure=type(e).__name__, http=getattr(e,"code",None))))
+          PY
