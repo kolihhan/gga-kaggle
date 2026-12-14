@@ -1,0 +1,57 @@
+name: GGA reconcile possible server-normalized practice slug
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-v21-cp312-own-catalog-20261215.yml]
+permissions: {}
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+          timeout 95s python -u - <<'PY'
+          import json,re
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest,ApiGetKernelSessionStatusRequest,ApiListKernelSessionOutputRequest
+          owner="kolihhan"
+          expected={"gga-v21-cp312-dual-practice-20261215","gga-v21-cp312-four-samples-20261215"}
+          def req(cls,slug):
+              r=cls()
+              r.user_name,r.kernel_slug,r.version_label=owner,slug,"v1"
+              return r
+          refs=set()
+          try:
+              for row in api.kernels_list(mine=True,search="gga-v21-cp312",page_size=50) or []:
+                  ref=getattr(row,"ref","") or (row.get("ref","") if isinstance(row,dict) else "")
+                  if re.fullmatch(r"kolihhan/gga-v21-cp312-[a-z0-9-]{1,56}",ref):
+                      refs.add(ref.split("/",1)[1])
+          except Exception as e:
+              print("owned_catalog_error="+type(e).__name__)
+          for slug in sorted(refs): print("owned_match="+slug)
+          with api.build_kaggle_client() as x:
+              k=x.kernels.kernels_api_client
+              control=k.get_kernel(req(ApiGetKernelRequest,"gga-cp312-local-wheel-scratch-20261215")).metadata
+              assert control.id and control.is_private, "ownership_control_failed"
+              print("ownership_control=true")
+              for slug in sorted(expected|{v for v in refs if "20261215" in v and ("four" in v or "dual" in v)}):
+                  try:
+                      item=k.get_kernel(req(ApiGetKernelRequest,slug))
+                      m=item.metadata
+                      print("kernel_evidence="+json.dumps({"slug":slug,"id":m.id,"version":m.current_version_number,"private":m.is_private,"internet":m.enable_internet,"shape":m.machine_shape}))
+                      state=json.loads(k.get_kernel_session_status(req(ApiGetKernelSessionStatusRequest,slug)).to_json()).get("status","")
+                      print("kernel_state="+slug+":"+str(state))
+                      if str(state).lower() in {"complete","completed","error","failed","running"}:
+                          raw=json.loads(k.list_kernel_session_output(req(ApiListKernelSessionOutputRequest,slug)).to_json())
+                          for i in re.finditer(r'\{[^\n{}]{0,240}\}',json.dumps(raw).replace('\\"','"').replace('\\n','\n')):
+                              try: row=json.loads(i[0])
+                              except ValueError: continue
+                              if row.get("game") in {"asteroid_capitalist","blarglike","cavebots","off_line"} and all(type(row.get(a)) in (float,int) for a in ("turns","refused","wall_seconds")):
+                                  print("exact_game="+json.dumps({a:row[a] for a in ("game","turns","refused","wall_seconds")}))
+                  except Exception as e:
+                      http=getattr(getattr(e,"response",None),"status_code",None)
+                      print("kernel_read_error="+slug+":"+str(http)+":"+type(e).__name__)
+          PY
