@@ -5,14 +5,14 @@ Evaluation-first, architecture-neutral research. This repository does not submit
 - [Official protocol](research/COMPETITION.md)
 - [Public baselines](baselines/README.md)
 - [Independent validation](evaluation/README.md)
-- [Experiment ledger](experiments/PHASE0.md)
+- [Current experiment ledger (active research branch)](https://github.com/kolihhan/gga-kaggle/blob/research/gga-kaggle-access-20261209/experiments/PHASE0.md)
 
 Run the scoring unit tests: `python -m unittest discover -s evaluation -v`.
 Competition data must remain outside this public repository.
 
 ## Branch map · 2026-12-14 MYT
 
-**Active research:** [`research/gga-kaggle-access-20261209`](https://github.com/kolihhan/gga-kaggle/tree/research/gga-kaggle-access-20261209). Start from its [live HEAD](https://github.com/kolihhan/gga-kaggle/commits/research/gga-kaggle-access-20261209/). The protocol and ledger links above are the original public landing material on `main`; the active branch contains later work. At this checkpoint `main` was 67 commits behind the active branch. Do not merge the active branch into `main` just to synchronize the landing page: workflow changes need separate review.
+**Active research:** [`research/gga-kaggle-access-20261209`](https://github.com/kolihhan/gga-kaggle/tree/research/gga-kaggle-access-20261209). Start from its [live HEAD](https://github.com/kolihhan/gga-kaggle/commits/research/gga-kaggle-access-20261209/). The protocol on `main` is the initial public landing material; the current ledger above is on the active research branch. At this checkpoint `main` was 67 commits behind the active branch. Do not merge the active branch into `main` just to synchronize the landing page: workflow changes need separate review.
 
 The dated evidence refs below are Markdown-only snapshots; the named experiment refs contain historical code and/or evidence. Keep new routine evidence on the active branch rather than opening a ref per check. No existing refs or workflows were removed, merged or replayed.
 
