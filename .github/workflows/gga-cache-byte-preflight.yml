@@ -57,8 +57,9 @@ jobs:
                       u = urlsplit(target)
                       host = u.hostname or ""
                       kaggle = host in {"www.kaggle.com", "kaggle.com", "api.kaggle.com"}
+                      output = host == "www.kaggleusercontent.com" and u.path.startswith("/kf/")
                       storage = host == "storage.googleapis.com" or host.endswith(".storage.googleapis.com")
-                      if u.scheme != "https" or u.username or u.password or not (kaggle or storage):
+                      if u.scheme != "https" or u.username or u.password or not (kaggle or output or storage):
                           if re.fullmatch(r"[a-zA-Z0-9.-]{1,100}", host):
                               print("unrecognized_public_download_host=" + host)
                           raise RuntimeError("unapproved_host")
@@ -82,7 +83,7 @@ jobs:
                       first = archive.next()
                       if first is None or first.name.split("/",1)[0] not in {"venv", "cache"}:
                           raise RuntimeError("unrecognized_archive_root")
-                  proof = {"public_cache_version": 3, "artifact": filename, "bytes_read": len(data),
+                  proof = {"requested_public_cache_version": 3, "artifact": filename, "bytes_read": len(data),
                            "archive_bytes": int(bound[2]), "initial_tar_header_valid": True,
                            "prefix_sha256": hashlib.sha256(data).hexdigest(),
                            "kaggle_candidate_mount_verified": False, "kaggle_run_launched": False}
