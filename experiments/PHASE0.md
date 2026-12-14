@@ -1,4 +1,15 @@
-# Phase 0 — 2026-12-09
+# GGA｜Phase 0 实验账本
+
+## Current decision · 2026-12-14 MYT
+
+- **Reference:** Ozertuu V21 has public **0.429** (script version `378721190`), an external result, not our score. The generic-only reproduction has not produced comparable official games.
+- **Last actual run:** private/offline [Kaggle V1](https://www.kaggle.com/code/kolihhan/gga-v21-four-official-samples-20261214), kernel `151985371`, notebook SHA-256 `f4ad3aa949f427778c9e144c232fa97308d973e638e2f7505061d0852d810519`. [Terminal log](https://github.com/kolihhan/gga-kaggle/actions/runs/49200408910/job/151356415428): **ERROR, 0/4 verified games**. The first cell did not see a readable regular file with exact basename `sgl-intel-prebuilt.tar`; model startup had not occurred. The one-time GPU approval was consumed; no new GPU run or formal submission.
+- **What the comparison resolved:** upstream notebook V3 (storage version `374134198`) lists the exact `.tar` output. [Saved-metadata comparison](https://github.com/kolihhan/gga-kaggle/actions/runs/49209402936/job/151385298910): private V1 and reference V21 both list the same bare upstream notebook slug. [Official CLI metadata documentation](https://github.com/Kaggle/kaggle-cli/blob/main/docs/kernels_metadata.md) specifies the bare slug format; neither the recorded source string nor the output listing proves the candidate runtime mounted that artifact. Do not relabel as an extension mismatch or assume the V3 pin was dropped.
+- **Next decision:** if a candidate-environment manifest proves the intended archive is present and readable, preserve its path/version evidence and review the smallest dependency fix; otherwise do not request another GPU. A/A and one generic matched change across all four official samples remain unexecuted. A smoke test or output listing is not a leaderboard score.
+
+---
+
+## Historical setup record · 2026-12-09
 
 ## E0: scoring arithmetic
 - Hypothesis: a minimal local helper can express the published arithmetic independently.
