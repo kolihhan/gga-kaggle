@@ -1,0 +1,71 @@
+name: Confirm GGA V21 gateway fix receipt read only
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-v21-cp312-gateway-reconcile-20261215.yml]
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Read private Kaggle notebook metadata and current state
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$(mktemp -d)"
+          trap 'rm -rf "$root"' EXIT
+          export KAGGLE_CONFIG_DIR="$root"
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+          timeout 105s python -u - <<'PY'
+          import hashlib, json, re, subprocess
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest, ApiListKernelSessionOutputRequest
+          slug="gga-v21-cp312-gateway-four-20261215"
+          q=ApiGetKernelRequest()
+          q.user_name="kolihhan"
+          q.kernel_slug=slug
+          q.version_label="v1"
+          try:
+              with api.build_kaggle_client() as k:
+                  r=k.kernels.kernels_api_client.get_kernel(q)
+              m=r.metadata
+              print("confirm_requested_version=true")
+              for key in ("text", "script", "source"):
+                  value=getattr(r,key,None)
+                  if isinstance(value,str) and value.lstrip().startswith("{"):
+                      try:
+                          nb=json.loads(value)
+                          cells=nb.get("cells", [])
+                          mode="".join(cells[-1]["source"]) if cells else ""
+                          print("confirm_dual_mode="+str(mode.startswith("if RERUN:") and "GGAInferenceServer().run()" in mode and "practice(Game, Agent()" in mode).lower())
+                          print("confirm_gateway_marker="+str("official_local_gateway_parquet_verified" in mode).lower())
+                          print("confirm_source_sha="+hashlib.sha256(value.encode()).hexdigest())
+                      except (KeyError,ValueError,TypeError): pass
+                      break
+              assert int(m.id)>0 and int(m.current_version_number)==1 and m.is_private and not m.enable_internet and m.machine_shape.lower()=="nvidiartxpro6000"
+              print(f"confirm_kernel_id={int(m.id)} version={int(m.current_version_number)}")
+              print(f"confirm_private={str(bool(m.is_private)).lower()} confirm_offline={str(not m.enable_internet).lower()} confirm_rtx6000={str(m.machine_shape.lower()=='nvidiartxpro6000').lower()}")
+              s=subprocess.run(["kaggle","kernels","status",f"kolihhan/{slug}/1"],text=True,capture_output=True,timeout=25,check=False)
+              mt=re.search(r'\b(QUEUED|PENDING|RUNNING|COMPLETE|COMPLETED|ERROR|FAILED|CANCELLED|CANCELED|ABORTED)\b',s.stdout)
+              state=mt.group(1) if s.returncode==0 and mt else "UNKNOWN"
+              print("confirm_status="+state,flush=True)
+              if state in {"RUNNING","COMPLETE","COMPLETED","ERROR","FAILED","ABORTED"}:
+                  o=ApiListKernelSessionOutputRequest()
+                  o.user_name,o.kernel_slug,o.version_label="kolihhan",slug,"v1"
+                  with api.build_kaggle_client() as k:
+                      raw=json.loads(k.kernels.kernels_api_client.list_kernel_session_output(o).to_json())
+                  log=raw.get("log","")
+                  for line in str(log).splitlines():
+                      try: row=json.loads(line.strip())
+                      except ValueError: continue
+                      if isinstance(row,dict) and row.get("game") in {"asteroid_capitalist","blarglike","cavebots","off_line"} and all(type(row.get(k)) in (int,float) for k in ("turns","refused","wall_seconds")):
+                          print("exact_game="+json.dumps({k:row[k] for k in ("game","turns","refused","wall_seconds")}))
+                  for value in ("verified_pinned_cp312","No Python 3.12 found","TimeoutExpired","AssertionError","FileNotFoundError","CUDA out of memory","Bundled CUDA 13 nvcc missing","official Chromium setup failed","model did not initialize within startup budget","not enough wall time for remaining complete games","Traceback"):
+                      if value in str(log): print("exact_marker="+value)
+          except Exception as exc:
+              print("confirm_failed_http="+str(getattr(getattr(exc,"response",None),"status_code",None)),flush=True)
+              raise SystemExit(1)
+          PY
