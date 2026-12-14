@@ -1,5 +1,9 @@
 # GGA｜Phase 0 实验账本
 
+## 19:00 MYT — native Python first, avoid an unneeded upload
+
+[Kaggle's official Docker release history](https://github.com/Kaggle/docker-python/releases) identifies v174 notebook CPU digest `56c1f98551eec88f416cac2c5fa0a2555d4ff0e3723c9a7d08503503d2b9d7ce`, GPU digest `151618ddd491958a87b4badd21e5e9fb646f408ad4582dcdde1c331f53864d71`, and the v173→v174 CPU change to CPython 3.12.16. The GPU v174 diff does not list a Python version change; this is release metadata, not a live RTX PRO 6000 check. The next candidate should measure native `sys.version`, `sysconfig`'s include directory/`Python.h`, and readability of the version-pinned Pennyroyal lock/wheel before adding the separate Astral archive (which passed our Actions CPU test). If native 3.12 plus headers and exact wheel read are observed, use native and avoid repackaging an interpreter. If either fails, log the first missing prerequisite and do not continue into model load/GPU. No Kaggle write, experiment or approval request in this window.
+
 ## 18:30 MYT — locked V21 offline install completed on GitHub CPU
 
 [Run #49260540611/job #151553105249](https://github.com/kolihhan/gga-kaggle/actions/runs/49260540611/job/151553105249) passed on GitHub Ubuntu: 6,640,272,567 compressed bytes in 36.12 s, matching all 211 archive entries and the pinned lock and uv hashes. Exact CPython 3.12.16 bootstrapped; the fully locked no-index install plus exact SGLang `--no-deps` reinstall took **83.47 s**; SGLang entry point and CUDA compiler file were present. This was a CPU dependency validation, not CUDA execution, Kaggle mounting, a model start, an official sample run, or a score. Keep the locked native path. Next gate: exact permitted Kaggle-side availability of the pinned interpreter and package asset and one bounded CPU-only candidate preflight approval before any write. No repeated large download, new GPU or submission.
