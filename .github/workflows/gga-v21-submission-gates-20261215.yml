@@ -1,0 +1,66 @@
+name: GGA verify exact V1 submission prerequisites read only
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-v21-submission-gates-20261215.yml]
+permissions: {}
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+          timeout 80s python -u - <<'PY'
+          import json,re
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest,ApiGetKernelSessionStatusRequest,ApiListKernelSessionOutputRequest
+          slug="gga-v21-cp312-cold-four-20261215"
+          def req(cls):
+              q=cls()
+              q.user_name,q.kernel_slug,q.version_label="kolihhan",slug,"v1"
+              return q
+          with api.build_kaggle_client() as x:
+              k=x.kernels.kernels_api_client
+              m=k.get_kernel(req(ApiGetKernelRequest)).metadata
+              assert m.id==152189833 and m.current_version_number==1 and m.is_private and not m.enable_internet
+              print("exact_identity_pass=true")
+              print("exact_state="+str(json.loads(k.get_kernel_session_status(req(ApiGetKernelSessionStatusRequest)).to_json()).get("status","")))
+              raw=json.loads(k.list_kernel_session_output(req(ApiListKernelSessionOutputRequest)).to_json())
+          print("output_response_keys="+",".join(sorted(k for k in raw if re.fullmatch(r"[A-Za-z]+",k))))
+          from datetime import timedelta
+          import subprocess
+          q=api.quota_view().gpu_quota
+          print("paid_scaling_off="+str(q is not None and q.is_pay_to_scale_enabled is False).lower())
+          if q and q.total_time_allowed is not None and q.time_used is not None:
+              balance=q.total_time_allowed-q.time_used-(q.time_reserved or timedelta())
+              print("free_unrounded_minutes="+str(round(balance.total_seconds()/60,2)))
+          def listed(o):
+              if isinstance(o,dict):
+                  for k,v in o.items():
+                      if isinstance(v,str) and k.lower() in ("file","filename","name","path") and re.fullmatch(r"[A-Za-z0-9_/.-]{1,125}",v): yield v
+                      elif isinstance(v,(dict,list)): yield from listed(v)
+              elif isinstance(o,list):
+                  for v in o: yield from listed(v)
+          files=list(listed(raw.get("files") or []))
+          for base in ("submission.parquet","agent.py","__notebook__.ipynb"):
+              print("artifact_present="+base+":"+str(any(s.split("/")[-1]==base for s in files)).lower())
+          print("artifact_names_parsed="+str(len(files)))
+          p=subprocess.run(["kaggle","competitions","submissions","generalist-gaming-agent","--csv","--page-size","100"],capture_output=True,text=True,timeout=35)
+          if p.returncode: print("receipt_query_ok=false")
+          else:
+              import csv,io
+              rows=list(csv.DictReader(io.StringIO(p.stdout)))
+              print("receipt_query_ok=true")
+              print("receipt_count_page1="+str(len(rows)))
+              if p.stdout.lstrip().startswith("[") or len(rows)>=100:
+                  print("receipt_csv_complete=false")
+              else:
+                  print("receipt_csv_complete=true")
+                  for row in rows:
+                      day=next((str(v) for k,v in row.items() if k and k.lower() in ("date","createdat","submittedat")),"")
+                      ref=next((str(v) for k,v in row.items() if k and k.lower() in ("ref","id","submissionref")),"")
+                      if re.fullmatch(r"[0-9T:.Z+ -]{10,40}",day) and re.fullmatch(r"[0-9]{1,20}",ref): print("receipt="+ref+" "+day)
+          PY
