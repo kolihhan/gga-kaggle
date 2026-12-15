@@ -1,0 +1,34 @@
+name: GGA verify pinned V21 clock and model-readiness contract
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-v21-startup-clock-contract-20261215.yml]
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: |
+          set -euo pipefail
+          curl --disable --proto '=https' --tlsv1.2 --fail --silent --show-error --location --max-time 25 https://www.kaggle.com/kernels/scriptcontent/378721190/download -o src.ipynb
+          python - <<'PY'
+          import ast,hashlib,json,pathlib
+          raw=pathlib.Path("src.ipynb").read_bytes()
+          assert hashlib.sha256(raw).hexdigest()=="489780498b9a9a18b378b7fa6b7325aae7647662e4d5d34b38a4d1364965186c"
+          vars={"SERVE_AT_S","INTERNAL_TIMEOUT","STARTUP_LIMIT_S","T0","START_TS","MODEL_START_TIMEOUT","HEALTH_TIMEOUT_S","STARTUP_WINDOW_S"}
+          for i,c in enumerate(json.loads(raw)["cells"]):
+              try: t=ast.parse("".join(c["source"]))
+              except SyntaxError: continue
+              for x in ast.walk(t):
+                  if isinstance(x,ast.Assign):
+                      for target in x.targets:
+                          if isinstance(target,ast.Name) and target.id in vars:
+                              if isinstance(x.value,ast.Constant) and isinstance(x.value.value,(int,float)):
+                                  print(f"clock_constant={i}:{target.id}:{x.value.value}")
+                              elif all(isinstance(v,(ast.Name,ast.Load,ast.Constant,ast.BinOp,ast.Add,ast.Sub,ast.Div,ast.Mult,ast.Call,ast.Attribute)) and (not isinstance(v,ast.Constant) or isinstance(v.value,(int,float))) for v in ast.walk(x.value)):
+                                  print(f"clock_expression={i}:{target.id}:{ast.unparse(x.value)}")
+                  if isinstance(x,ast.FunctionDef) and x.name in {"wait_until","launch","remaining"}:
+                      clock=sorted({v.attr for v in ast.walk(x) if isinstance(v,ast.Attribute) and v.attr in {"time","monotonic","poll","wait","ready","is_ready","health_url","is_set"}})
+                      print(f"clock_method={i}:{x.name}:{','.join(clock)}")
+          PY
