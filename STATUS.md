@@ -1,4 +1,9 @@
 # GGA current status
+
+## 2026-12-16 00:17 MYT — exact official score readback blocked before receipt
+- [Read-only Actions run #49587232887](https://github.com/kolihhan/gga-kaggle/actions/runs/49587232887/job/152694411056) uses the official Kaggle SDK single-receipt lookup for `59900039`, replacing CLI list/CSV. The SDK exited at authentication before querying the receipt (`stage=auth sdk_exit=true`). Official current scoring state and score are unknown; this does not indicate submission failure. Existing accepted receipt remains authoritative. No resubmission, paid compute, or new private run.
+- Stop rerunning unchanged. Owner action: restore the authorized Kaggle credential through this repo's Actions secret interface, not in chat or source. After restoration, rerun only the exact-ID readback workflow, never the submission workflow. This log does not distinguish missing, expired, or otherwise rejected authentication.
+
 Updated 2026-12-15 11:33 MYT.
 
 - **Official submission ACCEPTED 11:33 MYT: reference `59900039`, PENDING, no official score.** [Single-write native receipt](https://github.com/kolihhan/gga-kaggle/actions/runs/49455860946/job/152240577799). Exact GGA-08 Ready840 V1, private verification 4/4 + native Parquet, paid scaling disabled. The MYT daily official allowance is consumed. Next: inspect only official receipt `59900039`, do not rerun the submission workflow or launch a competing candidate while it scores.
