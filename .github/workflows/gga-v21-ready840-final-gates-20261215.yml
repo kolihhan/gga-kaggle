@@ -1,0 +1,94 @@
+name: GGA verify Ready840 V1 scored-submission gates read only
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-v21-ready840-final-gates-20261215.yml]
+permissions: {}
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+          timeout 130s python -u - <<'PY'
+          import json,re
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest,ApiGetKernelSessionStatusRequest,ApiListKernelSessionOutputRequest
+          slug="gga-v21-cp312-ready840-20261215"
+          def req(cls):
+              q=cls()
+              q.user_name,q.kernel_slug,q.version_label="kolihhan",slug,"v1"
+              return q
+          with api.build_kaggle_client() as x:
+              k=x.kernels.kernels_api_client
+              m=k.get_kernel(req(ApiGetKernelRequest)).metadata
+              assert m.id==152236917 and m.current_version_number==1 and m.is_private and not m.enable_internet and m.enable_gpu
+              print("exact_identity_pass=true")
+              print("exact_state="+str(json.loads(k.get_kernel_session_status(req(ApiGetKernelSessionStatusRequest)).to_json()).get("status","")))
+              raw=json.loads(k.list_kernel_session_output(req(ApiListKernelSessionOutputRequest)).to_json())
+          print("output_response_keys="+",".join(sorted(k for k in raw if re.fullmatch(r"[A-Za-z]+",k))))
+          from datetime import timedelta
+          import subprocess
+          log=None
+          for sub in (slug+"/1",slug):
+              pp=subprocess.run(["kaggle","kernels","logs","kolihhan/"+sub],capture_output=True,text=True,timeout=25)
+              if pp.returncode==0 and pp.stdout:
+                  log=pp.stdout;break
+          def strings(o):
+              if isinstance(o,dict):
+                  for v in o.values(): yield from strings(v)
+              elif isinstance(o,list):
+                  for v in o: yield from strings(v)
+              elif isinstance(o,str): yield o
+          buf="\n".join([log or "",*strings(raw.get("log")),*strings(raw.get("logs"))])
+          def matches(buf):
+              hits={}
+              for z in re.finditer(r'\{[^{}\n]{10,350}\}',buf):
+                  try: a=json.loads(z.group(0))
+                  except ValueError: continue
+                  game=a.get("game")
+                  if game in {"asteroid_capitalist","blarglike","cavebots","off_line"} and type(a.get("turns")) is int and type(a.get("refused")) is int and type(a.get("wall_seconds")) in (int,float):
+                      turns,refused,t=a["turns"],a["refused"],a["wall_seconds"]
+                      if 0<=refused<=turns<=100000 and turns>0 and 0<t<=3600: hits[game]=(turns,refused,t)
+              return hits
+          hits=matches(buf)
+          for game,(turns,refused,t) in sorted(hits.items()):print(f"verified_game={game}:{turns}:{refused}:{t}")
+          print(f"verified_games={len(hits)}")
+          print(f"four_game_wall_s={sum(x[2] for x in hits.values()):.3f}")
+          for marker in ["official_local_gateway_parquet_verified","official_agent_shim_verified","verified_pinned_cp312"]:
+              print("marker="+marker+":"+str(marker in buf).lower())
+          q=api.quota_view().gpu_quota
+          print("paid_scaling_off="+str(q is not None and q.is_pay_to_scale_enabled is False).lower())
+          if q and q.total_time_allowed is not None and q.time_used is not None:
+              balance=q.total_time_allowed-q.time_used-(q.time_reserved or timedelta())
+              print("free_unrounded_minutes="+str(round(balance.total_seconds()/60,2)))
+          def listed(o):
+              if isinstance(o,dict):
+                  for k,v in o.items():
+                      if isinstance(v,str) and k.lower() in ("file","filename","name","path") and re.fullmatch(r"[A-Za-z0-9_/.-]{1,125}",v): yield v
+                      elif isinstance(v,(dict,list)): yield from listed(v)
+              elif isinstance(o,list):
+                  for v in o: yield from listed(v)
+          files=list(listed(raw.get("files") or []))
+          for base in ("submission.parquet","agent.py","__notebook__.ipynb"):
+              print("artifact_present="+base+":"+str(any(s.split("/")[-1]==base for s in files)).lower())
+          print("artifact_names_parsed="+str(len(files)))
+          p=subprocess.run(["kaggle","competitions","submissions","generalist-gaming-agent","--csv","--page-size","100"],capture_output=True,text=True,timeout=35)
+          if p.returncode: print("receipt_query_ok=false")
+          else:
+              import csv,io
+              rows=list(csv.DictReader(io.StringIO(p.stdout)))
+              print("receipt_query_ok=true")
+              print("receipt_count_page1="+str(len(rows)))
+              if p.stdout.lstrip().startswith("[") or len(rows)>=100:
+                  print("receipt_csv_complete=false")
+              else:
+                  print("receipt_csv_complete=true")
+                  for row in rows:
+                      day=next((str(v) for k,v in row.items() if k and k.lower() in ("date","createdat","submittedat")),"")
+                      ref=next((str(v) for k,v in row.items() if k and k.lower() in ("ref","id","submissionref")),"")
+                      if re.fullmatch(r"[0-9T:.Z+ -]{10,40}",day) and re.fullmatch(r"[0-9]{1,20}",ref): print("receipt="+ref+" "+day)
+          PY
