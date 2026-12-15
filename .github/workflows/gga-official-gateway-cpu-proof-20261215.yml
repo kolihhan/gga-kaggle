@@ -1,0 +1,44 @@
+name: GGA verify exact CPU gateway contract
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-official-gateway-cpu-proof-20261215.yml]
+permissions: {}
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+          timeout 80s python -u - <<'PY'
+          import json,re
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest,ApiGetKernelSessionStatusRequest,ApiListKernelSessionOutputRequest
+          slug="gga-official-gateway-cpu-contract-20261215"
+          def req(cls):
+              q=cls()
+              q.user_name,q.kernel_slug,q.version_label="kolihhan",slug,"v1"
+              return q
+          with api.build_kaggle_client() as x:
+              k=x.kernels.kernels_api_client
+              m=k.get_kernel(req(ApiGetKernelRequest)).metadata
+              assert m.id==152219681 and m.current_version_number==1 and m.is_private and not m.enable_internet and not m.enable_gpu
+              print("exact_identity_pass=true")
+              print("exact_state="+str(json.loads(k.get_kernel_session_status(req(ApiGetKernelSessionStatusRequest)).to_json()).get("status","")))
+              raw=json.loads(k.list_kernel_session_output(req(ApiListKernelSessionOutputRequest)).to_json())
+          def walk(v):
+              if isinstance(v,dict):
+                  for x in v.values(): yield from walk(x)
+              elif isinstance(v,list):
+                  for x in v: yield from walk(x)
+              elif isinstance(v,str):
+                  yield v
+          fs=raw.get("files") or []
+          print("submission_parquet="+str(any(re.fullmatch(r"(?:[A-Za-z0-9_./-]+/)?submission\.parquet",x) for x in walk(fs))).lower())
+          logs="\n".join(walk(raw.get("log")))
+          for marker in ("official_gateway_import_verified","official_agent_shim_verified","official_local_gateway_parquet_verified","exact_official_harness_root_unavailable","CPU stub never starts a model or gameplay","FileNotFoundError","ModuleNotFoundError","ImportError","AssertionError","RuntimeError","TypeError","ValueError"):
+              print("contract_marker="+marker+":"+str(marker in logs).lower())
+          PY
