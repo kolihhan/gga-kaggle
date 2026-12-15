@@ -1,0 +1,122 @@
+name: GGA submit exact verified GGA Ready840 V1 once
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-v21-ready840-official-submit-20261215.yml]
+permissions: {}
+concurrency:
+  group: gga-official-submit-20261215
+  cancel-in-progress: false
+jobs:
+  read:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+          timeout 240s python -u - <<'PY'
+          import json,re
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest,ApiGetKernelSessionStatusRequest,ApiListKernelSessionOutputRequest
+          slug="gga-v21-cp312-ready840-20261215"
+          def req(cls):
+              q=cls()
+              q.user_name,q.kernel_slug,q.version_label="kolihhan",slug,"v1"
+              return q
+          with api.build_kaggle_client() as x:
+              k=x.kernels.kernels_api_client
+              m=k.get_kernel(req(ApiGetKernelRequest)).metadata
+              assert m.id==152236917 and m.current_version_number==1 and m.is_private and not m.enable_internet and m.enable_gpu
+              print("exact_identity_pass=true")
+              state=json.loads(k.get_kernel_session_status(req(ApiGetKernelSessionStatusRequest)).to_json()).get("status","")
+              assert state=="COMPLETE","STOP_NOT_COMPLETE"
+              print("exact_state=COMPLETE")
+              raw=json.loads(k.list_kernel_session_output(req(ApiListKernelSessionOutputRequest)).to_json())
+          print("output_response_keys="+",".join(sorted(k for k in raw if re.fullmatch(r"[A-Za-z]+",k))))
+          games={"asteroid_capitalist","blarglike","cavebots","off_line"}
+          def traverse(o):
+              if isinstance(o,dict):
+                  for k,v in o.items():
+                      yield k
+                      yield from traverse(v)
+              elif isinstance(o,list):
+                  for v in o: yield from traverse(v)
+              elif isinstance(o,str): yield o
+          files=raw.get("files") or []
+          print("artifact_count="+str(len(files)))
+          for s in traverse(files):
+              for name in re.findall(r'\b(?:asteroid_capitalist|blarglike|cavebots|off_line)[A-Za-z0-9_.-]{0,80}\.(?:mp4|webm|json)\b',s,re.I):
+                  print("game_artifact="+name)
+          log=raw.get("log") or ""
+          vals=list(traverse(log))
+          print("log_shape="+type(log).__name__+", leaf_count="+str(len(vals))+", length="+str(sum(len(v) for v in vals)))
+          seen=set()
+          for val in vals:
+              val=val.replace(r'\"','"').replace(r'\n', '\n')
+              for row in re.findall(r'\{[^{}\n]{1,350}\}',val):
+                  try: o=json.loads(row)
+                  except (TypeError,ValueError): continue
+                  if o.get("game") in games and all(type(o.get(k)) in (int,float) for k in ("turns","refused","wall_seconds")):
+                      rec={k:o[k] for k in ("game","turns","refused","wall_seconds")}
+                      v=json.dumps(rec,sort_keys=True)
+                      if v not in seen:
+                          print("exact_game="+v)
+                          seen.add(v)
+          print("game_receipts="+str(len(seen)))
+          for v in sorted(games):
+              print("game_log_mentions="+v+":"+str(sum(s.count(v) for s in vals)))
+          import csv,datetime,io,subprocess,time
+          from zoneinfo import ZoneInfo
+          comp="generalist-gaming-agent"
+          marker="gga-ready840-v1-152236917-20261215"
+          assert len(seen)==4,"STOP_FOUR_GAME_COUNT"
+          parsed=[json.loads(x) for x in seen]
+          assert {row["game"] for row in parsed}==games and all(0<row["turns"] and 0<=row["refused"]<=row["turns"] and 0<row["wall_seconds"]<=900 for row in parsed),"STOP_EXACT_GAME_PROOF"
+          assert sum(row["wall_seconds"] for row in parsed)<3600,"STOP_PRIVATE_RUNTIME"
+          assert all(any(re.fullmatch(r"(?:[A-Za-z0-9_./-]+/)?"+re.escape(name),s) for s in traverse(files)) for name in ["submission.parquet","agent.py"]),"STOP_NATIVE_ARTIFACT"
+          logtext="\n".join(vals)
+          assert "official_local_gateway_parquet_verified" in logtext and "official_agent_shim_verified" in logtext,"STOP_NATIVE_FORMAT"
+          def ledger():
+              p=subprocess.run(["kaggle","competitions","submissions",comp,"--csv","--page-size","100"],capture_output=True,text=True,timeout=35)
+              assert not p.returncode,"STOP_LEDGER_QUERY"
+              t=p.stdout.lstrip()
+              if not t or t.strip().lower() in {"no submissions found","no submissions found."}:return []
+              assert not t.startswith("["),"STOP_LEDGER_FORMAT"
+              rr=csv.DictReader(io.StringIO(t))
+              if rr.fieldnames is None:return []
+              assert "date" in rr.fieldnames and "description" in rr.fieldnames and "ref" in rr.fieldnames,"STOP_LEDGER_SCHEMA"
+              rows=list(rr)
+              assert len(rows)<100,"STOP_LEDGER_INCOMPLETE"
+              return rows
+          zone=ZoneInfo("Asia/Kuala_Lumpur")
+          today=datetime.date(2026,12,15)
+          assert datetime.datetime.now(zone).date()==today,"STOP_DATE_CHANGED"
+          for row in ledger():
+              assert marker not in row.get("description",""),"STOP_DUPLICATE"
+              stamp=datetime.datetime.fromisoformat(row["date"].replace("Z","+00:00"))
+              if stamp.tzinfo is None:stamp=stamp.replace(tzinfo=datetime.timezone.utc)
+              assert stamp.astimezone(zone).date()!=today,"STOP_DAILY_CAP"
+          q=api.quota_view().gpu_quota
+          assert q and q.is_pay_to_scale_enabled is False and q.total_time_allowed is not None and q.time_used is not None,"STOP_PAID_OR_UNKNOWN"
+          assert (q.total_time_allowed-q.time_used-(q.time_reserved or datetime.timedelta(0))).total_seconds()>=9*3600,"STOP_FREE_QUOTA_BELOW_RULE_CAP"
+          assert int(api.competition_get_submission_limits(comp).num_allowed_now)>0,"STOP_NO_SLOT"
+          print("formal_prehandoff_pass=true four_games=4 no_pay=true",flush=True)
+          print("single_official_write_begin=true",flush=True)
+          p=subprocess.run(["kaggle","competitions","submit",comp,"-k","kolihhan/"+slug,"-v","1","-f","submission.parquet","-m","Attributed Ozertuu V21 generic baseline; "+marker],capture_output=True,text=True,timeout=55)
+          print("submission_exit="+str(p.returncode),flush=True)
+          for delay in (0,5,10):
+              if delay:time.sleep(delay)
+              hits=[r for r in ledger() if marker in r.get("description","")]
+              if not hits:continue
+              assert len(hits)==1,"STOP_AMBIGUOUS_NO_RETRY"
+              ref=str(hits[0].get("ref",""))
+              state=str(hits[0].get("status","")).rsplit(".",1)[-1].upper()
+              assert re.fullmatch(r"\d{1,20}",ref),"STOP_AMBIGUOUS_REF_NO_RETRY"
+              print("official_submission_ref="+ref,flush=True)
+              print("official_submission_state="+(state if state in {"PENDING","QUEUED","RUNNING","COMPLETE","COMPLETED","ERROR","FAILED"} else "UNKNOWN"),flush=True)
+              break
+          else:raise SystemExit("STOP_RECEIPT_UNKNOWN_NO_RETRY")
+          PY
