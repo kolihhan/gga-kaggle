@@ -1,0 +1,67 @@
+name: GGA compare exact GGA cold-start readiness evidence
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-v21-cp312-startup-paired-evidence-20261215.yml]
+permissions: {}
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+          timeout 80s python -u - <<'PY'
+          import json,re
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest,ApiGetKernelSessionStatusRequest,ApiListKernelSessionOutputRequest
+          runs=(
+              ("cold_success","gga-v21-cp312-cold-four-20261215",152189833),
+              ("shim_timeout","gga-v21-cp312-shim-four-20261215",152207358),
+          )
+          def walk(x):
+              if isinstance(x,dict):
+                  for v in x.values(): yield from walk(v)
+              elif isinstance(x,list):
+                  for v in x: yield from walk(v)
+              elif isinstance(x,str):
+                  try: q=json.loads(x)
+                  except (ValueError,TypeError): q=None
+                  if isinstance(q,(dict,list)): yield from walk(q)
+                  else: yield x
+          def req(cls,slug):
+              q=cls()
+              q.user_name,q.kernel_slug,q.version_label="kolihhan",slug,"v1"
+              return q
+          stages={
+              "cp312":r"verified_pinned_cp312",
+              "wheel_install":r"(?:installed|resolved|prepared) \d+ packages in [0-9.]+(?:m|s|ms)",
+              "ready_http":r"Application startup complete|Uvicorn running|server is ready|200 OK",
+              "preload":r"loading weights|load model weights|load weights begin",
+              "weights_done":r"load weights end|loading weights took|model weights loaded",
+              "compile":r"capturing cuda graph|capture cuda graph|compiling",
+              "cuda_graph_done":r"capture cuda graph end|cuda graph capture took",
+              "serve_deadline":r"RuntimeError\s*:\s*model did not initialize within startup budget",
+          }
+          with api.build_kaggle_client() as x:
+              k=x.kernels.kernels_api_client
+              for tag,slug,kid in runs:
+                  m=k.get_kernel(req(ApiGetKernelRequest,slug)).metadata
+                  assert m.id==kid and m.current_version_number==1 and m.is_private and not m.enable_internet
+                  meta=json.loads(k.get_kernel_session_status(req(ApiGetKernelSessionStatusRequest,slug)).to_json())
+                  print(f"pair_identity={tag}:{kid}:{meta.get('status')}")
+                  raw=json.loads(k.list_kernel_session_output(req(ApiListKernelSessionOutputRequest,slug)).to_json())
+                  logs="\n".join(walk(raw.get('log'))).replace(r'\n','\n').replace(r'\"','"')
+                  logs=re.sub(r'\x1b\[[0-9;]*m|\\u001b\[[0-9;]*m','',logs)
+                  lines=logs.splitlines()
+                  for stage,pattern in stages.items():
+                      hits=[(i,line) for i,line in enumerate(lines) if re.search(pattern,line,re.I)]
+                      if hits:
+                          i,first=hits[0]
+                          clock=re.match(r'^\s*(\d{1,4}(?:\.\d+)?)[\t ]',first)
+                          print(f"pair_stage={tag}:{stage}:count={len(hits)}:line={i}:seconds={clock.group(1) if clock else 'unverified'}")
+                  for value in re.findall(r"(?:ready|serving) (?:after|at) ([0-9]{1,4}(?:\.[0-9]{1,4})?)s\b",logs,re.I):
+                      print(f"pair_ready_seconds={tag}:{value}")
+          PY
