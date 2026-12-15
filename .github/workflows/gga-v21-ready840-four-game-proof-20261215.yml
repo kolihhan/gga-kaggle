@@ -1,0 +1,65 @@
+name: GGA read deserialized Ready840 V1 four-game evidence
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/gga-v21-ready840-four-game-proof-20261215.yml]
+permissions: {}
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+          timeout 80s python -u - <<'PY'
+          import json,re
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest,ApiGetKernelSessionStatusRequest,ApiListKernelSessionOutputRequest
+          slug="gga-v21-cp312-ready840-20261215"
+          def req(cls):
+              q=cls()
+              q.user_name,q.kernel_slug,q.version_label="kolihhan",slug,"v1"
+              return q
+          with api.build_kaggle_client() as x:
+              k=x.kernels.kernels_api_client
+              m=k.get_kernel(req(ApiGetKernelRequest)).metadata
+              assert m.id==152236917 and m.current_version_number==1 and m.is_private and not m.enable_internet
+              print("exact_identity_pass=true")
+              print("exact_state="+str(json.loads(k.get_kernel_session_status(req(ApiGetKernelSessionStatusRequest)).to_json()).get("status","")))
+              raw=json.loads(k.list_kernel_session_output(req(ApiListKernelSessionOutputRequest)).to_json())
+          print("output_response_keys="+",".join(sorted(k for k in raw if re.fullmatch(r"[A-Za-z]+",k))))
+          games={"asteroid_capitalist","blarglike","cavebots","off_line"}
+          def traverse(o):
+              if isinstance(o,dict):
+                  for k,v in o.items():
+                      yield k
+                      yield from traverse(v)
+              elif isinstance(o,list):
+                  for v in o: yield from traverse(v)
+              elif isinstance(o,str): yield o
+          files=raw.get("files") or []
+          print("artifact_count="+str(len(files)))
+          for s in traverse(files):
+              for name in re.findall(r'\b(?:asteroid_capitalist|blarglike|cavebots|off_line)[A-Za-z0-9_.-]{0,80}\.(?:mp4|webm|json)\b',s,re.I):
+                  print("game_artifact="+name)
+          log=raw.get("log") or ""
+          vals=list(traverse(log))
+          print("log_shape="+type(log).__name__+", leaf_count="+str(len(vals))+", length="+str(sum(len(v) for v in vals)))
+          seen=set()
+          for val in vals:
+              val=val.replace(r'\"','"').replace(r'\n', '\n')
+              for row in re.findall(r'\{[^{}\n]{1,350}\}',val):
+                  try: o=json.loads(row)
+                  except (TypeError,ValueError): continue
+                  if o.get("game") in games and all(type(o.get(k)) in (int,float) for k in ("turns","refused","wall_seconds")):
+                      rec={k:o[k] for k in ("game","turns","refused","wall_seconds")}
+                      v=json.dumps(rec,sort_keys=True)
+                      if v not in seen:
+                          print("exact_game="+v)
+                          seen.add(v)
+          print("game_receipts="+str(len(seen)))
+          for v in sorted(games):
+              print("game_log_mentions="+v+":"+str(sum(s.count(v) for s in vals)))
+          PY
