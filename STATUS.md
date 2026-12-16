@@ -50,6 +50,54 @@ Updated 2026-12-15 11:33 MYT.
 - [ ] GGA-09 — Read only receipt 59900039. Last confirmed PENDING on 2026-12-15 MYT. On Dec 16 both repos stopped at SDK auth before lookup. First compare the last successful and failed workflow definitions for event/ref, environment, token binding name and client invocation (metadata only, never inspect secret values). If unchanged and already checked, wait for a verified fix or owner confirmation. No unchanged retries. After recovery run only the exact-ID reader, verify returned ID, record state and score if available. Pending → keep this item open. Terminal → check off, classify result before next experiment. Unknown → preserve receipt, never resubmit. GGA-01/02 prerequisites already satisfied by GGA-03 and GGA-08. Do not rebuild or repeat the first submission.
 - [ ] GGA-10 — One measurement-only follow-up, not a competing run. Hypothesis: Ready840 callback spread reflects turn-path latency, not the startup cutoff. Independently inspect already permitted practice traces for synchronized observation/reply timestamps first. If absent, add only monotonic per-turn duration counters (observation setup, model response, action packaging; no prompts/frames) to the next authorized unchanged V21 four-game baseline, not a stand-alone GPU job. Keep seeds where supported, model, action policy, 10-minute limits and platform fixed. The [Gamer serving ablation, Table 9](https://arxiv.org/html/2611.18397v3#S8) motivates separating first-token latency from decode if the pinned runtime already emits those metrics. [SGLang’s metric contract](https://github.com/sgl-project/sglang/blob/main/docs/docs/references/production_metrics.mdx) defines TTFT from API request creation to first token, so it includes queueing and is not isolated prefill. A non-streaming client return cannot measure first token; keep that metric unknown if the existing server does not expose it. Do not change streaming or add model requests just to collect it. Its 1,306→65.12 ms is cumulative on H200, not an isolated cache effect or a forecast for V21; do not queue a serving-stack swap. Report per-game stage p50/p95, refusal counts, callback totals and the fraction of callbacks taking over 200 ms. Treat 200 ms as decision cadence, not a reply deadline: slow replies apply at a later decision point. To measure actual skipped decision opportunities or action age, require the official harness observation/application tick indices; agent wall time or callback spacing alone is not enough. Do not substitute [GameDojo's empty-window calculation](https://github.com/THUSI-Lab/GameDojo/blob/main/environments/games/prototype/bossbench_llm/run.py): its harness explicitly inserts `floor(latency/0.2)` empty windows in simulated real-time mode; official GGA runs continuously and later application must be observed, not inferred from that formula. Report 90 s game-ending timeouts separately, and scores only from a sanctioned source. [Kaggle competition data timing description, as shown in notebook inputs](https://www.kaggle.com/code/sefacicek46/gga-01-eda-visual-trajectory-explorer/input). Stop if timings are not available without new competing compute, counters perturb callback time/action equivalence, or no stage dominantly explains the tail on multiple games. No per-game rules.
 
+  - GGA-10 receipt-order fixture (19:30 MYT; executable reference, not yet run in Actions): the [pinned monitor](https://github.com/kolihhan/gga-kaggle/blob/5764792e82e4b072af1685b5a67872a1298e8040/.github/workflows/gga-v21-cp312-ready840-20261215.yml#L300-L308) deduplicates on the first valid receipt per game. Keep that base receipt unchanged; accept optional timing exactly once separately, only when its game, turns, refusals and wall time match the first valid receipt. Missing, corrupt and conflicting duplicates may not suppress a later matching valid record. Use this stdin-free fixture against the Python reducer before changing the monitor; no Kaggle or game required. Stop if any base receipt changes or the four-game success gate ever depends on timing. The historical timing workflows require Kaggle inputs and do not test this reducer, so do not replay them.
+
+    ```python
+    from math import isfinite
+    BASE = ("game", "turns", "refused", "wall_seconds")
+    STAGES = {"observe", "policy", "tool", "total"}
+
+    def valid(timing, turns):
+        if not isinstance(timing, dict) or set(timing) != STAGES:
+            return False
+        for stage in timing.values():
+            if not isinstance(stage, dict):
+                return False
+            count, p50, p95, over = (
+                stage.get(k) for k in ("count", "p50_ms", "p95_ms", "over_200ms")
+            )
+            if type(count) is not int or count != turns:
+                return False
+            if not all(type(x) in (int, float) and 0 <= x <= 3_600_000
+                       and isfinite(x) for x in (p50, p95)) or p50 > p95:
+                return False
+            if type(over) is not int or not 0 <= over <= count:
+                return False
+        return True
+
+    def accept(rows):
+        receipts, optional = {}, {}
+        for row in rows:  # input: legacy-valid base rows only
+            key = row["game"]
+            base = {k: row[k] for k in BASE}
+            receipts.setdefault(key, base)
+            t = row.get("timing")
+            if key not in optional and base == receipts[key] and valid(t, base["turns"]):
+                optional[key] = t
+        return receipts, optional
+
+    g = dict(game="cavebots", turns=20, refused=0, wall_seconds=10.0)
+    stages = {s: dict(count=20, p50_ms=30, p95_ms=90, over_200ms=0)
+              for s in STAGES}
+    stages["total"].update(p95_ms=320, over_200ms=4)
+    good = dict(g, timing=stages)
+    bad = dict(g, timing={**stages, "total": dict(stages["total"], count=True)})
+    conflict = dict(good, refused=1)
+    for rows in ([g, good, good], [good, g], [g, bad, conflict, good]):
+        assert accept(rows) == ({"cavebots": g}, {"cavebots": stages})
+    assert accept([g, bad, conflict]) == ({"cavebots": g}, {})
+    ```
+
   - GGA-10 integration prep (12/16 11:00 MYT, source-verified; not executed): the exact [Ready840 producer](https://github.com/kolihhan/gga-kaggle/blob/5764792e82e4b072af1685b5a67872a1298e8040/.github/workflows/gga-v21-cp312-ready840-20261215.yml) has a practice-only seam at `practice(...)`, already passed a monotonic clock. The three outer calls measure observation retrieval, **whole** policy step (including any prompt/parse), and tool handling (not an application tick). Use this minimal probe in the sample arm only; leave the gateway/shim and serving path unchanged:
     ```python
     # Allocate stage_rows = [] inside each game, before its existing while loop.
