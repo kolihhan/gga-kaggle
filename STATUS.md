@@ -98,6 +98,8 @@ Updated 2026-12-15 11:33 MYT.
     assert accept([g, bad, conflict]) == ({"cavebots": g}, {})
     ```
 
+  - GGA-10 monitor integration preflight — [offline CPU Actions #49794189005](https://github.com/kolihhan/gga-kaggle/actions/runs/49794189005/job/153409239573), commit `7e89b13`: ran the actual Ready840 Python monitor loop with its transport replaced by synthetic status/log streams, comparing original with the candidate enrichment. Four scenarios passed, including a missing base game that must still fail. First/base rows and terminal exit codes matched exactly; late valid timing emitted once, malformed/conflicting timing ignored. No credentials, model, game or Kaggle command. The released Ready840 workflow was left intact because editing its file is itself a launch trigger; this is integration preflight, not a live rollout or score.
+
   - GGA-10 integration prep (12/16 11:00 MYT, source-verified; not executed): the exact [Ready840 producer](https://github.com/kolihhan/gga-kaggle/blob/5764792e82e4b072af1685b5a67872a1298e8040/.github/workflows/gga-v21-cp312-ready840-20261215.yml) has a practice-only seam at `practice(...)`, already passed a monotonic clock. The three outer calls measure observation retrieval, **whole** policy step (including any prompt/parse), and tool handling (not an application tick). Use this minimal probe in the sample arm only; leave the gateway/shim and serving path unchanged:
     ```python
     # Allocate stage_rows = [] inside each game, before its existing while loop.
