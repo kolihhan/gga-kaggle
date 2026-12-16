@@ -1,0 +1,77 @@
+name: GGA receipt ordering synthetic CPU fixture
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/gga-receipt-order-cpu-fixture-20261216.yml']
+permissions: {}
+jobs:
+  synthetic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Compare first-seen gate and independent enrichment
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from math import isfinite
+          BASE = ("game", "turns", "refused", "wall_seconds")
+          STAGES = {"observe", "policy", "tool", "total"}
+          
+          def valid(timing, turns):
+              if not isinstance(timing, dict) or set(timing) != STAGES:
+                  return False
+              for stage in timing.values():
+                  if not isinstance(stage, dict):
+                      return False
+                  count, p50, p95, over = (
+                      stage.get(k) for k in ("count", "p50_ms", "p95_ms", "over_200ms")
+                  )
+                  if type(count) is not int or count != turns:
+                      return False
+                  if not all(type(x) in (int, float) and 0 <= x <= 3_600_000
+                             and isfinite(x) for x in (p50, p95)) or p50 > p95:
+                      return False
+                  if type(over) is not int or not 0 <= over <= count:
+                      return False
+              return True
+          
+          def accept(rows):
+              receipts, optional = {}, {}
+              for row in rows:  # input: legacy-valid base rows only
+                  key = row["game"]
+                  base = {k: row[k] for k in BASE}
+                  receipts.setdefault(key, base)
+                  t = row.get("timing")
+                  if key not in optional and base == receipts[key] and valid(t, base["turns"]):
+                      optional[key] = t
+              return receipts, optional
+          
+          g = dict(game="cavebots", turns=20, refused=0, wall_seconds=10.0)
+          stages = {s: dict(count=20, p50_ms=30, p95_ms=90, over_200ms=0)
+                    for s in STAGES}
+          stages["total"].update(p95_ms=320, over_200ms=4)
+          good = dict(g, timing=stages)
+          bad = dict(g, timing={**stages, "total": dict(stages["total"], count=True)})
+          conflict = dict(good, refused=1)
+          for rows in ([g, good, good], [good, g], [g, bad, conflict, good]):
+              assert accept(rows) == ({"cavebots": g}, {"cavebots": stages})
+          assert accept([g, bad, conflict]) == ({"cavebots": g}, {})
+          
+          # A: original first-valid-receipt gate, with timing inserted under the same gate.
+          def first_only(rows):
+              seen = set()
+              optional = {}
+              for row in rows:
+                  game = row["game"]
+                  turns, refused, seconds = (row[k] for k in ("turns", "refused", "wall_seconds"))
+                  if game not in seen and isinstance(turns,int) and turns>0 and isinstance(refused,int) and 0<=refused<=turns and isinstance(seconds,(int,float)) and 0<seconds<=3600:
+                      seen.add(game)
+                      if valid(row.get("timing"), turns):
+                          optional[game] = row["timing"]
+              return optional
+          
+          assert first_only([g, good]) == {}, "negative control no longer reproduces"
+          assert accept([g, good])[1] == {"cavebots": stages}
+          print("PASS: original gate loses late timing; independent reducer preserves base and timing")
+          print("PASS: legacy-first, timing-first, repeated, corrupted, conflicting, and absent timing cases")
+          PY
