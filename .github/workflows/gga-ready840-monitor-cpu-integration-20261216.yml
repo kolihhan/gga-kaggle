@@ -1,0 +1,93 @@
+name: GGA Ready840 monitor offline CPU integration
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/gga-ready840-monitor-cpu-integration-20261216.yml']
+permissions: {}
+jobs:
+  synthetic_monitor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Exercise original and candidate Ready840 monitor with stubbed transport
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import contextlib, io, json
+          ORIGINAL = "import json\nimport re\nimport subprocess\nimport time\nTARGET=\"kolihhan/gga-v21-cp312-ready840-20261215/1\"\nEXPECTED={\"asteroid_capitalist\",\"blarglike\",\"cavebots\",\"off_line\"}\nTERMINAL={\"COMPLETE\",\"COMPLETED\",\"ERROR\",\"FAILED\",\"CANCELLED\",\"CANCELED\",\"ABORTED\"}\ndef call(args):\n    try:\n        r=subprocess.run([\"kaggle\",\"kernels\",*args,TARGET],capture_output=True,text=True,timeout=25,check=False)\n        return r.stdout if r.returncode==0 else \"\"\n    except subprocess.TimeoutExpired:\n        return \"\"\ndeadline=time.monotonic()+71*60\nseen=set()\nprev=None\nwhile time.monotonic()<deadline:\n    s=call([\"status\"])\n    status=(re.search(r'\\b(QUEUED|PENDING|RUNNING|COMPLETE|COMPLETED|ERROR|FAILED|CANCELLED|CANCELED|ABORTED)\\b',s) or [\"UNKNOWN\"])[0]\n    if status!=prev:\n        print(\"kaggle_notebook_status=\"+status,flush=True)\n        prev=status\n    if status in TERMINAL | {\"RUNNING\"}:\n        log=call([\"logs\"])\n        for line in log.splitlines():\n            try: row=json.loads(line.strip())\n            except ValueError: continue\n            if not isinstance(row,dict) or row.get(\"game\") not in EXPECTED:\n                continue\n            game=row[\"game\"]\n            turns,refused,seconds=(row.get(k) for k in (\"turns\",\"refused\",\"wall_seconds\"))\n            if game not in seen and isinstance(turns,int) and turns>0 and isinstance(refused,int) and 0<=refused<=turns and isinstance(seconds,(int,float)) and 0<seconds<=3600:\n                seen.add(game)\n                print(json.dumps(dict(game=game, turns=turns, refused=refused, wall_seconds=seconds)),flush=True)\n        if status in TERMINAL:\n            print(f\"kaggle_notebook_terminal={status} verified_game_rows={len(seen)}/4\",flush=True)\n            if status not in {\"COMPLETE\",\"COMPLETED\"}:\n                patterns={\"cache_missing\":\"practice requires the pinned precompiled cache\",\"model_not_ready\":\"model did not initialize\",\"browser_failed\":\"official Chromium setup failed\",\"time_budget\":\"not enough wall time\",\"oom\":\"out of memory\",\"input_missing\":\"FileNotFoundError\",\"import_error\":\"ModuleNotFoundError\",\"api_contract\":\"AttributeError\",\"timeout\":\"timed out\",\"runner_error\":\"Traceback\"}\n                for key,value in patterns.items():\n                    if value.lower() in log.lower():\n                        print(\"diagnostic=\"+key,flush=True)\n            raise SystemExit(0 if status in {\"COMPLETE\",\"COMPLETED\"} and seen==EXPECTED else 1)\n    time.sleep(65)\nprint(\"monitor_window_ended_no_retry=true\",flush=True)"
+          assert ORIGINAL.count("def call(args):") == 1
+          # Replace transport only. No external process or network is reachable in either arm.
+          def offline(code):
+              head, start, rest = code.partition("def call(args):")
+              discard, marker, tail = rest.partition("deadline=time.monotonic()")
+              assert start and marker and "subprocess.run" in discard
+              return head.replace("import subprocess\n", "") + "call = fake_call\n" + marker + tail.replace("time.sleep(65)", "pass")
+          
+          GAMES = ("asteroid_capitalist", "blarglike", "cavebots", "off_line")
+          BASE = ("game", "turns", "refused", "wall_seconds")
+          STAGES = ("observe", "policy", "tool", "total")
+          def valid(t, turns):
+              if type(t) is not dict or set(t) != set(STAGES):
+                  return False
+              for v in t.values():
+                  if type(v) is not dict or set(v) != {"count","p50_ms","p95_ms","over_200ms"}:
+                      return False
+                  c,a,b,n = (v[k] for k in ("count","p50_ms","p95_ms","over_200ms"))
+                  if type(c) is not int or c != turns or type(n) is not int or not 0 <= n <= c:
+                      return False
+                  if not (type(a) in (float,int) and type(b) in (float,int)
+                          and 0 <= a <= b <= 3600000):
+                      return False
+              return True
+          
+          hook = '                print(json.dumps(dict(game=game, turns=turns, refused=refused, wall_seconds=seconds)),flush=True)'
+          assert ORIGINAL.count(hook) == 1
+          new = ORIGINAL.replace("seen=set()\n", "seen=set()\nbase_by_game={}\ntiming_seen=set()\n")
+          new = new.replace(hook, hook + '''
+                          base_by_game[game]=(turns,refused,seconds)
+                      timing=row.get("timing")
+                      if (game in base_by_game and game not in timing_seen
+                              and base_by_game[game] == (turns,refused,seconds)
+                              and valid(timing,turns)):
+                          timing_seen.add(game)
+                          print(json.dumps(dict(timing_game=game, timing=timing)),flush=True)''')
+          assert new != ORIGINAL
+          rows = [dict(game=g, turns=20, refused=0, wall_seconds=10.) for g in GAMES]
+          timing = {g: dict(count=20,p50_ms=20,p95_ms=60,over_200ms=0) for g in STAGES}
+          timing["total"].update(p95_ms=320,over_200ms=4)
+          valid_late = dict(rows[0], timing=timing)
+          invalid_late = dict(rows[0], timing={**timing, "total": dict(timing["total"],count=True)})
+          conflicting = dict(valid_late, refused=1)
+          def execute(code, batches, states=("RUNNING","COMPLETE")):
+              sts, bs = iter(states), iter(batches)
+              def fake_call(args):
+                  if args == ["status"]:
+                      return next(sts)
+                  assert args == ["logs"]
+                  return "\n".join(map(json.dumps,next(bs)))
+              log=io.StringIO()
+              with contextlib.redirect_stdout(log):
+                  try:
+                      exec(compile(offline(code),"monitor.py","exec"), {"fake_call":fake_call,"valid":valid})
+                      raise AssertionError("monitor returned without terminal state")
+                  except SystemExit as e:
+                      rc=e.code
+              lines=log.getvalue().splitlines()
+              json_rows=[json.loads(s) for s in lines if s.startswith("{")]
+              return rc,[x for x in json_rows if "game" in x],[x for x in json_rows if "timing_game" in x]
+          cases=[
+              ([rows,rows+[invalid_late,conflicting,valid_late,valid_late]],0,1),
+              ([[valid_late]+rows[1:],rows],0,1),
+              ([rows,rows+[invalid_late,conflicting]],0,0),
+              ([rows[:3],rows[:3]],1,0),
+          ]
+          for logs,expected_rc,n in cases:
+              a,b=execute(ORIGINAL,logs),execute(new,logs)
+              assert a[0]==b[0]==expected_rc
+              assert a[1]==b[1]
+              assert len(a[1])==(4 if expected_rc==0 else 3)
+              assert len(b[2])==n
+              if n: assert b[2]==[{"timing_game":GAMES[0],"timing":timing}]
+          print("PASS 4/4 monitor fixture scenarios; original game receipts and terminal codes unchanged.")
+          print("PASS optional timing accepted once, not required for 4/4 receipt gate. No Kaggle process.")
+          PY
