@@ -63,6 +63,33 @@ Updated 2026-12-15 11:33 MYT.
     # Keep the existing turns/refused updates, exception propagation, and finally: game.stop().
     ```
     After the game, reduce to p50/p95 per column and `count(total > 0.2)/turns`; emit only sanitized aggregates. The current Actions parser rebuilds rows from only game/turns/refused/wall_seconds, so the new reader must explicitly allowlist numeric stage summaries or they will be lost. Before any remote baseline, use repo CPU preflight on an identical scripted callback fixture: unchanged observation/step/tool calls, action args, refusal count and terminal state; injected times must produce the expected stage values; quantify measurement overhead with the probe off/on. If the policy step dominates on multiple games, locate its existing model/packaging boundary next without changing sampling or transport. Otherwise don't change model settings. No throughput, official score, or timing evidence claimed here.
+  - GGA-10 optional-reader implementation (12:30 MYT; prepared, not executed). Call this after the existing base receipt passes validation; malformed timing does **not** remove the base receipt. Attach only the return value when non-None; otherwise record missing vs invalid separately, without logging raw timing input.
+    ```python
+    import math
+
+    def validated_timing(row):
+        raw = row.get("timing")
+        stages = ("observe", "policy", "tool", "total")
+        if not isinstance(raw, dict) or set(raw) != {"count", "over_200ms", *stages}:
+            return None
+        count, over = raw["count"], raw["over_200ms"]
+        if type(count) is not int or count != row["turns"]:
+            return None
+        if type(over) is not int or not 0 <= over <= count:
+            return None
+        result = {"count": count, "over_200ms": over}
+        for stage in stages:
+            pair = raw[stage]
+            if not isinstance(pair, dict) or set(pair) != {"p50", "p95"}:
+                return None
+            a, b = pair["p50"], pair["p95"]
+            if not all(type(v) in (int, float) and 0 <= v <= 3600 and math.isfinite(v) for v in (a, b)) or a > b:
+                return None
+            result[stage] = {"p50": a, "p95": b}
+        return result
+    ```
+    Durations are seconds; fractions derive from over/count. No production change: this is a runnable draft inside STATUS, awaiting an approved repo CPU execution path.
+
 - [x] GGA-01 — Produce the pinned public CPython 3.12.16 archive in a separate private CPU notebook. Trigger: [Actions workflow commit](https://github.com/kolihhan/gga-kaggle/commit/7ee3289946aa297d64374f58eb8316fecfcb0f8d), exact target `kolihhan/gga-cp312-public-toolchain-20261215`; [Actions and Kaggle v1 completion verified](https://github.com/kolihhan/gga-kaggle/actions/runs/49333216110/job/151807822497); do not relaunch. Remaining: read back the output manifest, then verify mount. Pass: COMPLETE + output manifest with pinned SHA and upstream notices. Stop on hash mismatch, non-private/non-CPU config, unverified identity or uncertain write; no blind retry.
 - [x] GGA-02b (STOP; same install timeout) — One private offline CPU retry under a new exact notebook identity. Hypothesis: the pinned dependency install on Kaggle mounts completes if given a less aggressive subprocess deadline. Keep interpreter, pinned inputs, lock and install commands fixed; increase only the setup deadline (lock 225 → 510 s, reinstall 55 → 110 s, enclosing CPU session 480 → 720 s) and place a marker between the two installs. Pass only with successful actual SGLang import/version and recorded setup time; this is not gameplay timing. On another timeout, stop stretching deadlines and switch to a packed environment or instrument exact I/O before any GPU. No relaunch of V1.
 - [x] GGA-02c (STOP) — Switch install strategy, not timeout: install the full explicitly pinned wheel list without transitive resolution (`--no-deps`), then require `uv pip check` plus the exact SGLang import/version. Same CP312, wheelhouse, lock, 510-s install cap and no GPU. Hypothesis: package resolution on the mounted index is the bottleneck. If it times out again or dependency consistency fails, stop direct mounts as an install strategy; next use a packed environment whose CPU mount and integrity can be tested without a competition source.
