@@ -1,5 +1,11 @@
 # GGA current status
 
+## 2026-12-18 · 14:33 MYT — GGA-15 real-harness attempt failed
+
+- [Launcher #50240592729 / job 154951981376](https://github.com/kolihhan/gga-kaggle/actions/runs/50240592729/job/154951981376), commit `f7dd2a9b52c35fb5a804ac3afd594693fd8885ed`, native private offline CPU **153001632 V1** (`kolihhan/gga-exp15-real-harness-hold-cpu-20261218)) RUNNING→ERROR. Preflight 14:31 MYT no competing Actions/kernels, MYT-day official receipts empty, free GPU 27.23/30h, reset 12/19 08:00 MYT, paid scaling off, GPU used 0. No submission. The launch wrapper’s `gga14_not_complete_no_retry` is a stale label inherited from the template, not a GGA-14 result or root cause.
+- [Exact-terminal readback #50240864526 / job 154952865075](https://github.com/kolihhan/gga-kaggle/actions/runs/50240864526/job/154952865075) confirms native ERROR and exit 0 for log retrieval. The allowlisted markers also occur in the notebook source; they cannot establish a specific failed stage. No verified wait/skip counts or four-game result. Do not rerun this setup unchanged or claim a policy outcome.
+- Next: switch from repackaging the browser into default CPU to the already proven Ready840 exact image for real-game validation, after isolating one generic change and checking quota and exact gates. The two-frame seam and public candidate license/exact version remain unverified; don't use title-only evidence or submit the failed variant. Official baseline remains 0.138 (#59900039).
+
 ## 2026-12-18 · 14:30 MYT — GGA-15 real practice smoke
 
 - No synthetic retry: attempt **GGA-15** on the four official sample games using the known Ready840 wheel dataset version and hash-pinned Python 3.12.16 toolchain. GGA-11 failed on missing Playwright; use local Playwright wheels and bundled browser only, no network or models. Compare identical generic hold pulse with two continuation actions (wait vs skip), 30s per arm, order alternated; only continuation action changes within this experiment. Measure accepted actions, consecutive refusals and continuing-action rates; stop at unsupported tool schema, missing runtime or increased refusals. Eight short arms are smoke evidence only, not 4/4 full competition timing nor an official score. CPU limit 12 minutes, GPU 0. Read live in-flight, quota/reset and daily ledger before any launch.
