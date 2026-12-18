@@ -1,0 +1,166 @@
+name: GGA-19B V2 original receipt only
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/exp-gga19b-v2-original-receipt.yml]
+permissions:
+  actions: read
+concurrency:
+  group: gga-receipt-reconciliation
+  cancel-in-progress: false
+jobs:
+  receipt:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - name: Check all repository active Actions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for s in queued in_progress; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$s&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do
+              if [ "$id" != "$GITHUB_RUN_ID" ]; then echo "other_active=$id"; exit 1; fi
+            done
+            echo "repo_${s}_other=none"
+          done
+      - run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Read canonical original and apply exact V2 rules
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          cd "$RUNNER_TEMP"
+          cat > dot_receipt_19b.py <<'CHECKER'
+          """Classify one exact native receipt. No network, launches or submission permissions."""
+          import json
+          import math
+          import sys
+          
+          GAMES = {"asteroid_capitalist", "blarglike", "cavebots", "off_line"}
+          
+          def classify(r):
+              if r.get("exact_match") is not True:
+                  return "RECONCILE"
+              state = str(r.get("native", "")).upper().split(".")[-1]
+              if state in {"QUEUED", "RUNNING", "PENDING"}:
+                  return "WAIT"
+              if state in {"ERROR", "FAILED", "CANCELLED", "CANCELED"}:
+                  return "INSPECT_FAILURE"
+              if state != "COMPLETE" or r.get("version_verified") is not True:
+                  return "RECONCILE"
+              rows = r.get("rows")
+              if not isinstance(rows, list) or len(rows) != 4 or not all(isinstance(x, dict) for x in rows):
+                  return "INCOMPLETE"
+              if {x.get("game") for x in rows} != GAMES:
+                  return "INCOMPLETE"
+              for x in rows:
+                  t, n, d = x.get("turns"), x.get("refused"), x.get("wall_seconds")
+                  if type(t) != int or t <= 0 or type(n) != int or not 0 <= n <= t:
+                      return "INCOMPLETE"
+                  if type(d) not in (float, int) or not math.isfinite(d) or d <= 0:
+                      return "INCOMPLETE"
+                  if n or d > 600:
+                      return "STOP"
+              if any(r.get(k) is not True for k in ("gateway_parquet", "startup_ok", "total_time_ok", "environment_verified")):
+                  return "CHECK_RUNTIME"
+              count = r.get("replacements")
+              if type(count) != int or count < 0:
+                  return "INCOMPLETE"
+              return "REVIEW_19B" if count else "NO_EFFECT"
+          
+          if __name__ == "__main__":
+              print(classify(json.load(sys.stdin)))
+          CHECKER
+          python -u - <<'PY'
+          import csv, io, hashlib, json, math, re, subprocess, sys
+          from datetime import datetime, timezone, timedelta
+          from pathlib import Path
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest
+          path=Path('dot_receipt_19b.py')
+          b=path.read_bytes()
+          assert hashlib.sha1(f'blob {len(b)}\0'.encode()+b).hexdigest()=='67229ace897bb06a692aba4af9461ee2c10fc52e'
+          print('rules_head=c83fab60e0cac1ccba05a0d5ccdb09822924e808', flush=True)
+          target='kolihhan/gga-exp19b-ready840-hold-continuity-20261218'
+          def call(*args):
+              try:
+                  p=subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=24)
+                  return p.stdout if p.returncode==0 else None
+              except subprocess.TimeoutExpired:
+                  return None
+          raw=call('kernels','status',target)
+          m=re.search(r'\b(QUEUED|RUNNING|PENDING|COMPLETE|COMPLETED|ERROR|FAILED|CANCELLED|CANCELED)\b',raw or '',re.I)
+          state=m.group(1).upper() if m else 'UNKNOWN'
+          if state=='COMPLETED': state='COMPLETE'
+          receipt={'exact_match':state!='UNKNOWN','native':state,'version_verified':False,'environment_verified':False,'gateway_parquet':False,'startup_ok':False,'total_time_ok':False,'rows':[],'replacements':None}
+          print('native='+json.dumps(dict(ref=target,status=state,checked=datetime.now(timezone.utc).isoformat())),flush=True)
+          ledger=call('competitions','submissions','generalist-gaming-agent','-v','-q')
+          ids=[]
+          if ledger:
+              now=datetime.now(timezone(timedelta(hours=8))).date()
+              for r in csv.DictReader(io.StringIO(ledger)):
+                  sid=r.get('ref') or ''
+                  if not sid.isdigit(): continue
+                  status=r.get('status') or ''
+                  score=r.get('publicScore') or ''
+                  if sid=='59900039':
+                      print('official_original='+json.dumps(dict(id=sid,status=status if re.fullmatch('[A-Za-z_.]{1,48}',status) else 'UNKNOWN',score=score if re.fullmatch('[0-9.]{1,16}',score) else None)),flush=True)
+                  try:
+                      d=datetime.fromisoformat(r.get('date','').replace('Z','+00:00'))
+                      if d.tzinfo is not None and d.astimezone(timezone(timedelta(hours=8))).date()==now: ids.append(sid)
+                  except ValueError: pass
+          print('dated_receipts='+json.dumps(sorted(set(ids))),flush=True)
+          if state in {'COMPLETE','ERROR','FAILED','CANCELED','CANCELLED'}:
+              try:
+                  r=ApiGetKernelRequest()
+                  r.user_name,r.kernel_slug,r.version_label='kolihhan',target.split('/')[1],'v1'
+                  with api.build_kaggle_client() as c:
+                      d=json.loads(c.kernels.kernels_api_client.get_kernel(r).to_json())
+                  def safe_id(keys):
+                      for k in keys:
+                          v=d.get(k)
+                          if str(v).isdigit() and 0<int(v)<10**15: return int(v)
+                      return None
+                  v=safe_id(('versionNumber','currentVersionNumber'))
+                  kn=safe_id(('kernelId','id'))
+                  ref=str(d.get('ref') or d.get('kernelRef') or '').lower().strip('/')
+                  receipt['version_verified']=v==1 and ref==target
+                  print('original_version='+json.dumps(dict(native_kernel_id=kn,version=v,exact_version_verified=receipt['version_verified'])),flush=True)
+              except Exception as e: print('version_read='+type(e).__name__,flush=True)
+              log=call('kernels','logs',target)
+              if log is not None:
+                  # Parse emitted JSON only, never source lines or raw competition logs.
+                  rowmap={}; duplicates=set()
+                  for l in log.splitlines():
+                      k=l.find('{')
+                      if k<0 or not re.fullmatch(r'[\s0-9.eE+\-\[\],:]*',l[:k]): continue
+                      try: row=json.loads(l[k:].strip())
+                      except ValueError: continue
+                      if not isinstance(row,dict): continue
+                      g=row.get('game'); t=row.get('turns'); n=row.get('refused'); d=row.get('wall_seconds'); f=row.get('hold_replacements')
+                      if g not in {'asteroid_capitalist','blarglike','cavebots','off_line'} or type(t) is not int or t<=0 or type(n) is not int or not 0<=n<=t or type(d) not in (int,float) or not math.isfinite(d) or not 0<d<=3600 or type(f) is not int or not 0<=f<=t: continue
+                      if g in rowmap: duplicates.add(g)
+                      rowmap[g]=(dict(game=g,turns=t,refused=n,wall_seconds=d),f)
+                  receipt['rows']=[r for g,(r,f) in rowmap.items() if g not in duplicates]
+                  if len(receipt['rows'])==4: receipt['replacements']=sum(f for r,f in rowmap.values())
+                  def emitted(mark):
+                      return any(re.fullmatch(r'[\s0-9.eE+\-\[\],:]*'+re.escape(mark),l) for l in log.splitlines())
+                  receipt['gateway_parquet']=emitted('official_local_gateway_parquet_verified')
+                  # Timed startup, total wall and full environment are not inferred from practice rows.
+                  receipt['startup_ok']=False
+                  receipt['total_time_ok']=False
+                  receipt['environment_verified']=False
+                  accepted={'cache_missing':'practice requires the pinned precompiled cache','model_not_ready':'model did not initialize','oom':'out of memory','module_missing':'ModuleNotFoundError','timeout':'not enough wall time for remaining complete games'}
+                  if state in {'ERROR','FAILED'}:
+                      print('failure_markers='+json.dumps([name for name,needle in accepted.items() if any(re.search(r'^\s*(?:[0-9.eE+\-\[\],:]+\s+)?(?:[A-Za-z]+Error|Error):.*'+re.escape(needle),line,re.I) for line in log.splitlines())]),flush=True)
+              print('logs_accessible='+str(log is not None).lower(),flush=True)
+          print('safe_receipt='+json.dumps(receipt,allow_nan=False),flush=True)
+          checked=subprocess.run([sys.executable,str(path)],input=json.dumps(receipt),text=True,capture_output=True,check=True)
+          verdict=checked.stdout.strip()
+          assert verdict in {'RECONCILE','WAIT','INSPECT_FAILURE','INCOMPLETE','STOP','CHECK_RUNTIME','REVIEW_19B','NO_EFFECT'}
+          print('decision='+verdict,flush=True)
+          PY
