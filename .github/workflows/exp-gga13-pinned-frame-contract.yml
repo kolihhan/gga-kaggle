@@ -1,0 +1,44 @@
+name: GGA-13 pinned frame contract gate
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/exp-gga13-pinned-frame-contract.yml]
+permissions: {}
+jobs:
+  preflight:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Inspect exact public baseline without executing its code
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --disable --proto '=https' --tlsv1.2 --fail --silent --show-error --location --max-time 30 https://www.kaggle.com/kernels/scriptcontent/378721190/download -o source.ipynb
+          python3 - <<'PY'
+          import ast, hashlib, json, re
+          from collections import Counter
+          from pathlib import Path
+          b=Path('source.ipynb').read_bytes()
+          assert hashlib.sha256(b).hexdigest()=='489780498b9a9a18b378b7fa6b7325aae7647662e4d5d34b38a4d1364965186c'
+          print('source_exact_378721190=true')
+          cells=json.loads(b)['cells']
+          for i in [3,*range(4,20),32,33]:
+              if cells[i]['cell_type']!='code': continue
+              s=''.join(cells[i]['source'])
+              if s.startswith('%%writefile '): s=s.split('\n',1)[1]
+              t=ast.parse(s)
+              for c in [n for n in t.body if isinstance(n,ast.ClassDef)]:
+                  for f in [n for n in c.body if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef))]:
+                      names=Counter(n.attr for n in ast.walk(f) if isinstance(n,ast.Attribute) and re.search('image|frame|history|screen|observe|chat|generate',n.attr,re.I))
+                      keys=Counter(n.value for n in ast.walk(f) if isinstance(n,ast.Constant) and isinstance(n.value,str) and n.value in ('image','image_url','images','frame','frames','screenshots','messages','elapsed_s'))
+                      calls=[]
+                      for n in ast.walk(f):
+                          if not isinstance(n,ast.Call): continue
+                          callee=getattr(n.func,'attr','')
+                          if callee in ('create','chat','generate','_build_messages','_build_prompt','inference','infer','complete','predict'):
+                              kw=sorted(k.arg for k in n.keywords if k.arg in ('messages','image','images','generation_config','prompt'))
+                              calls.append([callee,kw])
+                      if (names or keys or calls or f.name=='step') and re.fullmatch('[A-Za-z_][A-Za-z0-9_]{0,80}',c.name) and re.fullmatch('[A-Za-z_][A-Za-z0-9_]{0,80}',f.name):
+                          print('frame_path='+json.dumps(dict(cell=i,cls=c.name,method=f.name,line=f.lineno,attrs=names,keys=keys,calls=calls),sort_keys=True))
+          PY
