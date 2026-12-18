@@ -1,0 +1,418 @@
+name: GGA-20 Ready840 coach history four samples
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/exp-gga20-coach-history-ready840.yml]
+permissions:
+  actions: read
+concurrency:
+  group: gga-research-single
+  cancel-in-progress: false
+jobs:
+  practice:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - name: Fail closed if other repository Actions are active
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do
+              if [ "$id" != "$GITHUB_RUN_ID" ]; then echo "another_active_run=$id"; exit 1; fi
+            done
+          done
+      - name: Reconstruct and verify approved notebook from pinned public V21
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga-approved-run"
+          mkdir -m 700 "$root"
+          cd "$root"
+          curl --disable --proto '=https' --tlsv1.2 --fail --silent --show-error --location --max-time 30 https://www.kaggle.com/kernels/scriptcontent/378721190/download -o source.ipynb
+          cat > rebuild.py <<'PY'
+          import ast, hashlib, json, pathlib
+          p = pathlib.Path('source.ipynb')
+          assert hashlib.sha256(p.read_bytes()).hexdigest() == '489780498b9a9a18b378b7fa6b7325aae7647662e4d5d34b38a4d1364965186c'
+          nb = json.loads(p.read_text())
+          cells = nb['cells']
+          src = lambda c: ''.join(c['source'])
+          assert src(cells[19]).startswith('MODEL_AGENT = QwenAgent')
+          assert 'class Agent(TwoTierAgent)' in src(cells[19])
+          assert 'from solvers.dispatch' in src(cells[31])
+          assert 'GGAInferenceServer().run()' in src(cells[33])
+          assert 'from __main__ import Agent' in src(cells[33])
+          # Leave the exact existing fallback and the official entry point untouched.
+          note = {'cell_type': 'markdown','metadata': {}, 'source': [
+          '# GGA V21 generic-only baseline (unscored)\n',
+          'Source: Ozertuu, GGA Agent 0.429+ V21, Apache-2.0, Kaggle scriptVersionId=378721190. Original code includes the credited QwenFN model stack and its upstream attributions.\n',
+          'Change: remove all four scripted practice solvers and their dispatch. The existing generic fallback runs on every game. Not the scored V21 configuration.\n']}
+          nb['cells'] = [note, *[cells[i] for i in [3,*range(4,20),32,33]]]
+          count = 0
+          for cell in nb['cells']:
+              if cell['cell_type'] != 'code':
+                  continue
+              cell['outputs'], cell['execution_count'] = [], None
+              s = src(cell)
+              if s.startswith('%%writefile '):
+                  s = s.split('\n', 1)[1]
+              ast.parse(s)
+              assert 'solvers.dispatch' not in s and '/working/solvers' not in s
+              count += 1
+          nb['metadata'].pop('papermill',None)
+          # The download flags are inconsistent (accelerator set, isGpuEnabled false).
+          # Keep asset revisions/image fixed and explicitly enable the required hardware.
+          kg = nb['metadata']['kaggle']
+          assert kg['accelerator'] == 'nvidiaRtxPro6000' and not kg['isInternetEnabled']
+          kg['isGpuEnabled'] = True
+          out = pathlib.Path('gga-v21-generic-only.ipynb')
+          out.write_text(json.dumps(nb, ensure_ascii=False, indent=1) + '\n')
+          again = json.loads(out.read_text())
+          assert again['metadata']['kaggle']['dataSources'] == json.loads(p.read_text())['metadata']['kaggle']['dataSources']
+          assert all(not c.get('outputs') for c in again['cells'])
+          assert sum(src(c).count('class Agent(TwoTierAgent)') for c in again['cells']) == 1
+          print('Parsed Python cells:',count)
+          print('Unchanged generic and server entry point; no sample solver writes/imports.')
+          print('SHA-256', hashlib.sha256(out.read_bytes()).hexdigest())
+          
+          source = bytes(out.read_bytes())
+          assert hashlib.sha256(source).hexdigest()=="fd3ffb6f32e7e93a091176e6c5a5b443cf289651f1ac5596dee83a72ce6e407a"
+          def make_cell(src):
+              return dict(cell_type="code",metadata={},source=src.splitlines(keepends=True),outputs=[],execution_count=None)
+          nb['cells'].insert(1,make_cell("import os\nimport time as practice_clock\nfrom pathlib import Path\nif os.environ.get('KAGGLE_IS_COMPETITION_RERUN'):\n    raise RuntimeError('practice only: refuses competition reruns')\nif not any(p.is_file() for p in Path('/kaggle/input').rglob('sgl-intel-prebuilt.tar')):\n    raise RuntimeError('practice requires the pinned precompiled cache')\npractice_started = practice_clock.monotonic()\n"))
+          nb['cells'][-1]=make_cell("import json\nfrom gga.game import Game\nGAMES = ('asteroid_capitalist', 'blarglike', 'cavebots', 'off_line')\nGAME_SECONDS = 600\nSTARTUP_LIMIT_S = 810\nORCHESTRATION_RESERVE_S = 120\nSESSION_LIMIT_S = 3600\n\ndef practice(game_class, agent, clock, started, emit):\n    results = []\n    for i, name in enumerate(GAMES):\n        if SESSION_LIMIT_S - (clock() - started) < GAME_SECONDS * (len(GAMES)-i) + ORCHESTRATION_RESERVE_S:\n            raise TimeoutError('not enough wall time for remaining complete games')\n        t = clock()\n        game = game_class(name, video_dir='/kaggle/working')\n        turns = refused = 0\n        try:\n            game.initialize({'minutes': GAME_SECONDS/60})\n            tools = game.tools()\n            while not game.is_terminal():\n                obs = game.get_observation()\n                a = agent.step(obs, tools)\n                result = game.handle_tool(a.tool, a.params)\n                turns += 1\n                refused += int(not result['ok'] and not game.is_terminal())\n        finally:\n            game.stop()\n        result = dict(game=name, turns=turns, refused=refused, wall_seconds=round(clock()-t,3))\n        if not turns:\n            raise RuntimeError(f'no actual callbacks for {name}')\n        emit(result)\n        results.append(result)\n    return results\n\n\nif chromium.wait(timeout=max(1, STARTUP_LIMIT_S-(practice_clock.monotonic()-practice_started))):\n    raise RuntimeError('official Chromium setup failed')\nif not MANAGER.wait_until(SERVE_AT_S):\n    raise RuntimeError('model did not initialize within startup budget')\npractice(Game, Agent(), practice_clock.monotonic, practice_started,\n         lambda row: print(json.dumps(row), flush=True))\n")
+          final=pathlib.Path("approved.ipynb")
+          final.write_text(json.dumps(nb,ensure_ascii=False,indent=1)+'\n',encoding='utf-8')
+          assert hashlib.sha256(final.read_bytes()).hexdigest()=="f4ad3aa949f427778c9e144c232fa97308d973e638e2f7505061d0852d810519"
+          print("approved_notebook_sha256_verified=true")
+          ix=next(i for i,c in enumerate(nb["cells"]) if "PY312 = find_python312()" in src(c))
+          original=src(nb["cells"][ix])
+          before="        run(install + [\"-r\", str(LOCK)], env=install_env)"
+          after="        assert sha256(LOCK) == \"4b0ee12848c1e7c3a51b0819de3a1ae63a967313fd1f62b9e2ca6b9c82b8da02\"\n        assert sha256(uv_wheels[0]) == \"d0837cb0ec80f830198e4a0fe86385e2a8ba8846f066acd243a1c15f4d52ca74\"\n        srcs = sorted(WHEELS.glob(\"*.whl\"))\n        need = sum(p.stat().st_size for p in srcs)\n        assert need == 6701494157 and shutil.disk_usage(PREFIX).free >= need + 10_000_000_000\n        local = Path(PREFIX) / \"wheel-scratch\"\n        local.mkdir()\n        copy = \"import pathlib,shutil,sys; a,b=map(pathlib.Path,sys.argv[1:]); [shutil.copyfile(p,b/p.name) for p in sorted(a.glob('*.whl'))]\"\n        subprocess.run([PY312, \"-c\", copy, str(WHEELS), str(local)], check=True, timeout=150)\n        assert {p.name:p.stat().st_size for p in srcs} == {p.name:p.stat().st_size for p in local.glob(\"*.whl\")}\n        install[-1] = str(local)\n        wheel = local / wheel.name\n        subprocess.run(install + [\"--no-deps\", \"-r\", str(LOCK)], check=True, env=install_env, timeout=510)"
+          assert original.count(before)==1 and original.count("PY312 = find_python312()")==1
+          expected='PY312 = find_python312()'
+          selected='PY312 = "/tmp/py312/python/bin/python3.12"\nassert _usable312(PY312)'
+          patched=original.replace(expected,selected,1).replace(before,after,1)
+          ast.parse(patched)
+          assert patched.replace(selected,expected,1).replace(after,before,1)==original
+          nb["cells"][ix]["source"]=patched.splitlines(keepends=True)
+          prep="import hashlib, tarfile, subprocess\nfrom pathlib import Path\na=list(Path(\"/kaggle/input\").rglob(\"cpython-3.12.16+20261211-x86_64-unknown-linux-gnu-install_only.tar.gz\"))\nassert len(a)==1 and a[0].stat().st_size==59874132, \"exact_cp312_mount_missing_or_ambiguous\"\nwith a[0].open(\"rb\") as f:\n    assert hashlib.file_digest(f,\"sha256\").hexdigest()==\"cd959f38722c05b785b263c2514ef9fae32ee0f216de415986e673d6af73dda7\"\nassert (a[0].parent/\"UPSTREAM-NOTICES.txt\").stat().st_size>0\ndest=Path(\"/tmp/py312\")\ndest.mkdir(exist_ok=False)\nwith tarfile.open(a[0],\"r:gz\") as tf:\n    tf.extractall(dest,filter=\"data\")\nexe=dest/\"python/bin/python3.12\"\nassert subprocess.check_output([str(exe),\"--version\"],text=True,timeout=10).strip()==\"Python 3.12.16\"\nprint(\"verified_pinned_cp312\",flush=True)\n"
+          ast.parse(prep)
+          nb["cells"][1]["source"] += prep.splitlines(keepends=True)
+          final.write_text(json.dumps(nb,ensure_ascii=False,indent=1)+'\n',encoding='utf-8')
+          print("cp312_practice_notebook_sha256="+hashlib.sha256(final.read_bytes()).hexdigest())
+          print("runtime_only_patch_verified=true")
+          assert hashlib.sha256(final.read_bytes()).hexdigest()=="af91360b74e0705a5b1bb6108200925f24a2ba5ffb8c23aa6d9fd5be1fffb925"
+          import textwrap
+          prelude=src(nb["cells"][1])
+          guard="if os.environ.get('KAGGLE_IS_COMPETITION_RERUN'):\n    raise RuntimeError('practice only: refuses competition reruns')\n"
+          assert prelude.count(guard)==1
+          cold_guard="if not any(p.is_file() for p in Path(\'/kaggle/input\').rglob(\'sgl-intel-prebuilt.tar\')):\n    raise RuntimeError(\'practice requires the pinned precompiled cache\')\n"
+          assert prelude.count(cold_guard)==1
+          nb["cells"][1]["source"]=prelude.replace(guard,"",1).replace(cold_guard,"",1).splitlines(keepends=True)
+          practice_src=src(nb["cells"][-1])
+          official_src=src(cells[33])
+          assert "practice(Game, Agent()" in practice_src and "GGAInferenceServer().run()" in official_src
+          mode="if RERUN:\n"+textwrap.indent(official_src.rstrip()+"\n","    ")+"else:\n"+textwrap.indent(practice_src.rstrip()+"\n","    ")
+          parsed=ast.parse(mode).body
+          assert len(parsed)==1 and isinstance(parsed[0],ast.If)
+          assert ast.dump(ast.Module(body=parsed[0].body,type_ignores=[]))==ast.dump(ast.parse(official_src))
+          assert ast.dump(ast.Module(body=parsed[0].orelse,type_ignores=[]))==ast.dump(ast.parse(practice_src))
+          nb["cells"][-1]["source"]=mode.splitlines(keepends=True)
+          verified_cold=(json.dumps(nb,ensure_ascii=False,indent=1)+'\n').encode()
+          assert hashlib.sha256(verified_cold).hexdigest()=="ca66b9d2d73a93e6add87e8d0180b6901dae383b4cc93045b67dfaaff683af7a"
+          gateway_src="from kaggle_evaluation.gga.gga_inference_server import GGAInferenceServer\nfrom pathlib import Path\nimport os\nos.chdir('/kaggle/working')\nGGAInferenceServer().run_local_gateway()\nartifact=Path('/kaggle/working/submission.parquet')\nassert artifact.is_file() and artifact.stat().st_size >= 12\nwith artifact.open('rb') as fp:\n    assert fp.read(4)==b'PAR1'\n    fp.seek(-4,2)\n    assert fp.read(4)==b'PAR1'\nprint('official_local_gateway_parquet_verified',flush=True)\n"
+          before_shim=json.loads(json.dumps(nb))
+          before_shim["cells"][-1]["source"]=(mode+textwrap.indent(gateway_src,"    ")).splitlines(keepends=True)
+          assert hashlib.sha256((json.dumps(before_shim,ensure_ascii=False,indent=1)+'\n').encode()).hexdigest()=="b71afd6cf0bcdf72e02e1e5f3bcb3414c0fafdd534d43d21970c9e242c42c25d"
+          writers=[v for v in ast.walk(ast.parse(official_src)) if isinstance(v,ast.Call) and isinstance(v.func,ast.Attribute) and v.func.attr=="write_text" and v.args and isinstance(v.args[0],ast.Constant) and isinstance(v.args[0].value,str) and "from __main__ import Agent" in v.args[0].value]
+          assert len(writers)==1
+          shim=writers[0].args[0].value
+          st=ast.parse(shim)
+          assert any(isinstance(v,ast.ImportFrom) and v.module=="__main__" and any(n.name=="Agent" for n in v.names) for v in st.body)
+          import tempfile
+          with tempfile.TemporaryDirectory() as root:
+              target=pathlib.Path(root)/"agent.py"
+              target.write_text(shim,encoding="utf-8")
+              assert target.read_text(encoding="utf-8")==shim
+              compile(target.read_bytes(),"agent.py","exec")
+          print("official_shim_cpu_contract_pass=true")
+          gateway_src=gateway_src.replace("GGAInferenceServer().run_local_gateway()", "Path('/kaggle/working/agent.py').write_text("+repr(shim)+", encoding='utf-8')\nassert Path('/kaggle/working/agent.py').read_text(encoding='utf-8')=="+repr(shim)+"\nprint('official_agent_shim_verified',flush=True)\nGGAInferenceServer().run_local_gateway()",1)
+          mode+=textwrap.indent(gateway_src,"    ")
+          checked=ast.parse(mode).body[0]
+          assert ast.dump(ast.Module(body=checked.body,type_ignores=[]))==ast.dump(ast.parse(official_src))
+          assert ast.dump(ast.Module(body=checked.orelse,type_ignores=[]))==ast.dump(ast.parse(practice_src+gateway_src))
+          print("gateway_only_change_verified=true")
+          nb["cells"][-1]["source"]=mode.splitlines(keepends=True)
+          stock=(json.dumps(nb,ensure_ascii=False,indent=1)+'\n').encode()
+          assert hashlib.sha256(stock).hexdigest()=="75a3e5938fe684c294109df46128a95017d6cc5928ed0776f8bd6d71969849ae"
+          import re
+          pat=r"(?m)^([ \t]*SERVE_AT_S\s*=\s*)(13\.5\s*\*\s*60)([ \t]*(?:#.*)?)$"
+          hits=[(i,m) for i,c in enumerate(nb["cells"]) if c["cell_type"]=="code" for m in re.finditer(pat,src(c))]
+          assert len(hits)==1
+          i,m=hits[0]
+          a=src(nb["cells"][i])
+          old=m.group(2)
+          b=a[:m.start(2)]+"840"+a[m.end(2):]
+          ast.parse(b)
+          assert b[:m.start(2)]+old+b[m.start(2)+3:]==a
+          nb["cells"][i]["source"]=b.splitlines(keepends=True)
+          assert 810 < 840 < 900
+          print("cpu_preflight_same_gga05_except_readiness_810_to_840=true")
+
+
+          import builtins
+          # Only the repository's frozen, hash-matched source is eligible.
+          matches = [(i, src(c)) for i, c in enumerate(nb["cells"])
+                     if c["cell_type"] == "code" and "class QwenAgent" in src(c)
+                     and "def _plan_images(" in src(c)]
+          assert len(matches) == 1, "coach_cell_not_unique"
+          i, whole = matches[0]
+          prefix, body = ("", whole)
+          if whole.startswith("%%writefile "):
+              line, body = whole.split("\n", 1)
+              prefix = line + "\n"
+          tree = ast.parse(body)
+          cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "QwenAgent")
+          methods = {n.name:n for n in cls.body if isinstance(n, ast.FunctionDef)}
+          chooser = methods["_plan_images"]
+          request = methods["_plan_request"]
+          founds = [n for n in ast.walk(chooser) if isinstance(n, ast.BinOp)
+                    and ast.unparse(n) == "chosen + [now]"]
+          assert len(founds) == 1 and founds[0].lineno == founds[0].end_lineno, "coach_seam_not_unique"
+          assert sum(isinstance(n,ast.Attribute) and n.attr == "_plan_images" for n in ast.walk(request)) == 1
+          # Fail closed if fixed history-count or oldest-frame references appear in the
+          # request or referenced constant strings. Dynamic current/previous labels are okay.
+          names = {n.id for n in ast.walk(request) if isinstance(n, ast.Name)}
+          req_text = [n.value for n in ast.walk(request) if isinstance(n,ast.Constant) and type(n.value) is str]
+          for n in tree.body:
+              if isinstance(n, ast.Assign) and any(isinstance(t,ast.Name) and t.id in names for t in n.targets):
+                  req_text.extend(v.value for v in ast.walk(n.value) if isinstance(v,ast.Constant) and type(v.value) is str)
+          fixed = r"\b(?:three|3|two|2)\s+(?:frames|images|screenshots)\b|\b(?:oldest|8\s*(?:s|seconds)\s+ago)\b|\b(?:image|frame|screenshot)\s*#?\s*[123]\b"
+          assert not any(re.search(fixed, t, re.I) for t in req_text), "coach_prompt_uses_fixed_frame_count_or_positions"
+          for v in ast.walk(request):
+              if isinstance(v,ast.Subscript) and isinstance(v.slice,ast.Constant) and type(v.slice.value) is int:
+                  assert not re.search(r"frame|image|history",ast.unparse(v.value),re.I), "coach_request_has_fixed_frame_index"
+          n = founds[0]
+          lines = body.splitlines(keepends=True)
+          line = lines[n.lineno-1]
+          src_bytes = line.encode("utf-8")
+          old_expr = b"chosen + [now]"
+          assert src_bytes[n.col_offset:n.end_col_offset] == old_expr, "source_span_mismatch"
+          variant = b"_gga20_history(chosen) + [now]"
+          lines[n.lineno-1] = (src_bytes[:n.col_offset]+variant+src_bytes[n.end_col_offset:]).decode()
+          edited = "".join(lines)
+          assert edited.replace(variant.decode(),old_expr.decode(),1)==body and body.count(variant.decode())==0
+          helper = '''
+          def _gga20_history(chosen):
+              if len(chosen) < 2:
+                  return chosen
+              import builtins
+              builtins._gga20_history_drops = getattr(builtins, "_gga20_history_drops", 0) + 1
+              return chosen[1:]
+          '''
+          # Appended helper is instrumentation plus the slice; notebook originals are not run here.
+          ast.parse(edited + helper)
+          ns = {}
+          exec(compile(helper,"gga20_isolated_local_helper","exec"), ns)
+          for count in (0,1,2):
+              trial = list(range(count))
+              expected = trial[1:] if count == 2 else trial
+              assert ns["_gga20_history"](trial) == expected
+          assert builtins._gga20_history_drops==1
+          del builtins._gga20_history_drops
+          nb["cells"][i]["source"]=(prefix+edited+helper).splitlines(keepends=True)
+          game=src(nb["cells"][-1])
+          orig_game=game
+          before="            turns = refused = 0\n"
+          assert game.count(before)==1
+          game=game.replace(before,before+'            import builtins\n            drops_start = getattr(builtins, "_gga20_history_drops", 0)\n',1)
+          measure=(
+              ("                game.initialize({'minutes': GAME_SECONDS/60})\n","                gameplay_started = clock()\n"),
+              ("            finally:\n","                gameplay_finished = clock()\n"),
+              ("                game.stop()\n","            cleanup_finished = clock()\n"),
+          )
+          for anchor, added in measure:
+              assert game.count(anchor)==1
+              if anchor=="            finally:\n":
+                  game=game.replace(anchor,added+anchor,1)
+              else:
+                  game=game.replace(anchor,anchor+added,1)
+          tail="wall_seconds=round(clock()-t,3))"
+          metrics=('wall_seconds=round(clock()-t,3), init_seconds=round(gameplay_started-t,3), '
+                   'gameplay_seconds=round(gameplay_finished-gameplay_started,3), '
+                   'cleanup_seconds=round(cleanup_finished-gameplay_finished,3), '
+                   'coach_history_drops=getattr(builtins,"_gga20_history_drops",0)-drops_start, '
+                   'experiment="GGA20")')
+          assert game.count(tail)==1
+          game=game.replace(tail,metrics,1)
+          assert [ast.dump(x) for x in ast.parse(game).body[0].body]==[ast.dump(x) for x in ast.parse(orig_game).body[0].body]
+          ast.parse(game)
+          nb["cells"][-1]["source"]=game.splitlines(keepends=True)
+          print("gga20_exact_seam_and_rollback_verified=true",flush=True)
+          final.write_text(json.dumps(nb,ensure_ascii=False,indent=1)+'\n',encoding='utf-8')
+          h=hashlib.sha256(final.read_bytes()).hexdigest()
+          pathlib.Path("dual.sha256").write_text(h+"\n")
+          print("exact_dual_mode_notebook_sha256="+h)
+          PY
+          python rebuild.py
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Verify free eligible quota and issue one private save-and-run
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/gga-approved-run"
+          export KAGGLE_CONFIG_DIR="$PWD/config"
+          mkdir -m 700 "$KAGGLE_CONFIG_DIR"
+          test -n "$KAGGLE_API_TOKEN"
+          cat > launch.py <<'PY'
+          """Launch only the authorized private GGA smoke. Never submits or retries a write."""
+          import csv
+          import re
+          import hashlib
+          import json
+          from pathlib import Path
+          import subprocess
+          import sys
+          from datetime import timedelta
+          from urllib.request import Request, urlopen
+          from urllib.parse import urlsplit
+          
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiSaveKernelRequest
+          from kagglesdk.kernels.types.kernels_enums import KernelExecutionType
+          
+          TARGET = "kolihhan/gga-exp20-ready840-coach-history-20261218"
+          NOTEBOOK_SHA = Path("dual.sha256").read_text().strip()
+          IMAGE = "gcr.io/kaggle-private-byod/python@sha256:9a6bcfda6d03b2cd9aa347ee8c1bae62043328ed0f4afe9bda014e4f8bbf9435"
+          COMPETITION = "generalist-gaming-agent"
+          CACHE = "ozertuu/gga-sglang-cache-builder/3"
+          MODELS = ["dfranzen/intel-qwen3.8-flash-next-w4a16-autoround/Transformers/default/1",
+                    "dfranzen/albucino-qwen3-8-flash-next-drafter/Transformers/default/1"]
+          WHEELS = "dfranzen/pennyroyal-v253/1"
+          p = Path("approved.ipynb")
+          raw = p.read_bytes()
+          assert hashlib.sha256(raw).hexdigest() == NOTEBOOK_SHA
+          nb = json.loads(raw)
+          kg = nb["metadata"]["kaggle"]
+          assert kg["dockerImageVersionId"] == 31499
+          assert (kg["accelerator"], kg["isInternetEnabled"], kg["isGpuEnabled"]) == ("nvidiaRtxPro6000",False,True)
+          assert [(v["sourceType"],v["sourceId"]) for v in kg["dataSources"]] == [
+              ("competition",165501), ("datasetVersion",20134793), ("kernelVersion",374134198),
+              ("modelInstanceVersion",1007009), ("modelInstanceVersion",1007514)]
+          assert "verified_pinned_cp312" in "".join(nb["cells"][1]["source"])
+          assert "practice(Game, Agent()" in "".join(nb["cells"][-1]["source"])
+          assert sum("GGAInferenceServer().run()" in "".join(c["source"]) for c in nb["cells"]) == 1
+          # Deliberately test V21's original cold fallback with the CPU-proven local wheel bootstrap.
+  
+          def readkl(*args):
+              r=subprocess.run(["kaggle",*args],capture_output=True,text=True,timeout=24,check=False)
+              if r.returncode:
+                  raise RuntimeError("preflight cli query failed")
+              return r.stdout.strip()
+          
+          own = readkl("kernels","list","--mine","--search","gga","--csv")
+          rows = list(csv.DictReader(own.splitlines()))
+          assert rows and all(r.get("ref","").startswith("kolihhan/") for r in rows)
+          found = readkl("kernels","list","--mine","--search",TARGET.split("/")[1],"--csv")
+          if found != "Not found":
+              rows = csv.DictReader(found.splitlines())
+              assert "ref" in (rows.fieldnames or []) and all(r.get("ref") != TARGET for r in rows)
+
+          # Same-competition and quota checks immediately before the single write.
+          terminal=r'\b(complete|completed|succeeded|success|error|failed|cancelled|canceled)\b'
+          refs=set()
+          tokens=set()
+          page=None
+          for _ in range(12):
+              rs=api.kernels_list_with_response(mine=True,competition=COMPETITION,page_token=page,page_size=50)
+              assert rs is not None
+              for kn in rs.kernels or []:
+                  raw=json.loads(kn.to_json())
+                  ref=str(raw.get('ref') or getattr(kn,'ref','') or '').strip().lower()
+                  ref=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',ref).strip('/')
+                  if not ref:
+                      ref=str(raw.get('authorSlug') or raw.get('userName') or '').lower()+'/'+str(raw.get('slug') or raw.get('kernelSlug') or '').lower()
+                  assert re.fullmatch(r'kolihhan/[a-z0-9_.-]+',ref) and '..' not in ref
+                  refs.add(ref)
+              page=rs.next_page_token
+              if not page: break
+              assert page not in tokens
+              tokens.add(page)
+          else: raise RuntimeError('owned_catalog_pagination_unresolved')
+          assert refs and TARGET not in refs
+          from concurrent.futures import ThreadPoolExecutor
+          def is_terminal(ref):
+              return bool(re.search(terminal,readkl("kernels","status",ref),re.I))
+          with ThreadPoolExecutor(max_workers=3) as pool:
+              assert all(pool.map(is_terminal,sorted(refs))),"same_competition_kernel_inflight_or_unknown"
+          print("gga_owned_terminal_count="+str(len(refs)),flush=True)
+          import io, math
+          from datetime import datetime,timezone
+          now=datetime.now(timezone.utc)
+          def parse(d):
+              t=datetime.fromisoformat(d.replace("Z","+00:00"))
+              return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+          ledger=list(csv.DictReader(io.StringIO(readkl("competitions","submissions",COMPETITION,"-v","-q"))))
+          mytz=timezone(timedelta(hours=8))
+          assert ledger and all(x.get("date") and x.get("ref") for x in ledger)
+          print("official_day_myt_ids="+json.dumps([x["ref"] for x in ledger if parse(x["date"]).astimezone(mytz).date()==now.astimezone(mytz).date()]),flush=True)
+          prior=[x for x in ledger if x["ref"]=="59900039"]
+          assert len(prior)==1
+          print("official_original_59900039_status="+str(prior[0].get("status"))+" public="+str(prior[0].get("publicScore")),flush=True)
+          quotas=json.loads(readkl("quota","--format","json"))
+          g=[x for x in quotas if x.get("resource")=="GPU"]
+          assert len(g)==1 and g[0].get("refreshAt"),"gpu_reset_unknown"
+          reset=parse(g[0]["refreshAt"])
+          assert reset>now
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False
+          assert q.total_time_allowed is not None and q.time_used is not None
+          assert (q.time_reserved is not None and q.time_reserved==timedelta(0)),"an_active_gpu_reservation_or_unknown"
+          balance=q.total_time_allowed-q.time_used
+          days=max(1,math.ceil((reset-now).total_seconds()/86400))
+          allowance=(balance.total_seconds()/60)/days
+          print("gga_gpu_budget="+json.dumps(dict(checked=now.isoformat(),refresh=reset.isoformat(),remaining_min=round(balance.total_seconds()/60,3),date_divisor=days,day_limit_min=round(allowance,3),paid_scaling=False,cap_min=60)),flush=True)
+          assert allowance>=60,"free_day_budget_insufficient"
+          assert readkl("competitions","files","-c",COMPETITION,"--csv")
+          for c in nb["cells"]:
+              c["source"]="".join(c["source"])
+          req=ApiSaveKernelRequest()
+          req.slug=TARGET
+          req.new_title="GGA Exp20 Ready840 Coach History 20261218"
+          req.text=json.dumps(nb,ensure_ascii=False)
+          req.language="python"
+          req.kernel_type="notebook"
+          req.enable_gpu=True
+          req.enable_tpu=False
+          req.enable_internet=False
+          req.is_private=True
+          req.machine_shape="NvidiaRtxPro6000"
+          req.session_timeout_seconds=3600
+          req.kernel_execution_type=KernelExecutionType.SAVE_AND_RUN_ALL
+          req.docker_image=IMAGE
+          req.docker_image_pinning_type="original"
+          req.kernel_data_sources=["kolihhan/gga-cp312-public-toolchain-20261215"]
+          req.dataset_data_sources=[WHEELS]
+          req.competition_data_sources=[COMPETITION]
+          req.model_data_sources=MODELS
+          assert req.is_private and not req.enable_internet and req.session_timeout_seconds == 3600
+          print("one_write_begin free_quota=true paid_scaling=false pinned_mounts=5 timeout_seconds=3600 private=true",flush=True)
+          try:
+              with api.build_kaggle_client() as k:
+                  r=k.kernels.kernels_api_client.save_kernel(req)
+          except Exception as exc:
+              status=getattr(getattr(exc,"response",None),"status_code",None)
+              print("launch_receipt_unconfirmed http_status=" + str(status),flush=True)
+              raise SystemExit(2)
+          invalid=bool(r.error or r.invalid_tags or r.invalid_dataset_sources or r.invalid_kernel_sources or r.invalid_competition_sources or r.invalid_model_sources)
+          if invalid or not r.kernel_id or r.version_number != 1 or (r.ref or "").lower() != TARGET:
+              print(f"launch_receipt_unconfirmed server_error={bool(r.error)} invalid_sources={invalid} version1={r.version_number==1}",flush=True)
+              raise SystemExit(3)
+          print(f"launch_accepted kernel_id={r.kernel_id} version={r.version_number} ref={TARGET}",flush=True)
+          PY
+          timeout --signal=TERM 185s python -u launch.py
