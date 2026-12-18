@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   practice:
-    if: github.run_number == 1 && github.run_attempt == 1
+    if: github.run_number == 2 && github.run_attempt == 1
     runs-on: ubuntu-24.04
     timeout-minutes: 14
     steps:
@@ -204,18 +204,16 @@ jobs:
           nb["cells"][1]["source"] = pre.splitlines(keepends=True)
           game = src(nb["cells"][-1])
           old = game
-          markers = [
-              ("    if chromium.wait(", "    print('gga22_phase_practice_entry',flush=True)\n"),
-              ("    if not MANAGER.wait_until(", "    print('gga22_phase_chromium_ready',flush=True)\n"),
-              ("    practice(Game, Agent(),", "    print('gga22_phase_model_ready',flush=True)\n"),
-              ("    GGAInferenceServer().run_local_gateway()", "    print('gga22_phase_gateway_entry',flush=True)\n")]
-          for anchor, marker in markers:
-              assert sum(line.startswith(anchor) for line in game.splitlines()) == 1
-              game=game.replace("\n"+anchor,"\n"+marker+anchor,1)
-          rolled=game
-          for _, marker in markers:
-              rolled=rolled.replace(marker,"",1)
-          assert rolled == old
+          root = ast.parse(game)
+          branch = root.body[0]
+          assert len(root.body)==1 and isinstance(branch,ast.If) and branch.orelse
+          body_lines = game.splitlines(keepends=True)
+          at = branch.orelse[0].lineno-1
+          assert branch.orelse[0].col_offset==4
+          stage = "    print('gga22_phase_practice_entry',flush=True)\n"
+          body_lines.insert(at,stage)
+          game = "".join(body_lines)
+          assert game.count(stage)==1 and game.replace(stage,"",1)==old
           ast.parse(game)
           nb["cells"][-1]["source"] = game.splitlines(keepends=True)
           print("gga22_actor_call_single_change_rollback_verified=true",flush=True)
