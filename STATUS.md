@@ -1,5 +1,10 @@
 # GGA current status
 
+## 2026-12-18 · 16:30 MYT — GGA-19B native receipt resolved, QUEUED
+
+- [Read-only Actions #50257677216 / job 155008246456](https://github.com/kolihhan/gga-kaggle/actions/runs/50257677216/job/155008246456), commit `8640e666c14a719da9dcded449c0c688899cc914`: 16:32:16 MYT repo-wide Actions census excluding this lookup had no other queued/in_progress runs. At 16:32:24 MYT, exact native CLI status for [canonical GGA-19B](https://www.kaggle.com/code/kolihhan/gga-exp19b-ready840-hold-continuity-20261218) was **QUEUED**; unscoped owner listing returned 50 rows and corroborated one candidate. Alternate hyphenated slug did not resolve. Prior one-write response reported version 1; native lookup did not independently supply numeric kernel/version IDs. The 15:31 filtered no-match was not proof of rejection. No second GPU/notebook write, no new official submission. Previous official **#59900039 = 0.138 COMPLETE** confirmed; no game results yet.
+- Next: only read the canonical running/queued receipt until it is terminal. Then read all four allowlisted harness rows (turns, refusals, wall time, replacements) and apply the frozen decision gate. Prior live free quota is timestamped 15:30 in the launch entry; no resource start in this round. GGA-13 / 17 / 18 remain the ordered contingent queue below.
+
 ## 2026-12-18 · 15:30 MYT — GGA-19 Ready840 one-change policy validation
 
 - Hypothesis: reduce generic `QwenAgent` action sampling temperature by half to reduce decoding variance/invalid actions on genuine game states. Change a single nonzero numeric temperature at the exact actor request seam; no change to coach, budgets, prompt, runtime, image, models, harness, or per-game routing. Require one unambiguous actor AST location and byte-exact rollback to the stock Ready840 Notebook; otherwise no GPU launch. Same four public samples, 10-minute caps and gateway; compare feasibility, wall time and refused/turns against prior Ready840 (4/4, zero refusals, 2471.809 s). Historical comparison is an operability reference, not matched game seeds or causal score evidence.
