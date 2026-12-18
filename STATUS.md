@@ -4,6 +4,12 @@
 
 
 
+## Dot V2 · 2026-12-18 21:30 MYT — GGA-20 four-game validation preregistration
+
+- Round `GGA-20261218-2130`, task `6b1982141830819196d1d8b0ebc6d741`; rules HEAD `5d44348e5931d3c225b0eb507b59fc0f8552b068`. GGA-20 candidate only: remove the oldest ordinary coach history frame when two distinct previous frames exist. Preserve nearest, NOW, transition behavior, order, model, mounts, image, gateway, official code branch and sample time budget. Prior CPU contract: 386 paired cases, 375 changes, 0 invariant failures.
+- Hypothesis: sending fewer historical images may reduce coach overhead without increasing tool refusals. Report four sample receipts with separate initialization/gameplay/cleanup + how many history drops actually fired. Accept only COMPLETE exact native V1, 4/4 full public sample receipts with real callbacks, nonzero drops, no nonterminal refusals, per-game gameplay no longer than the official 600s budget, total session within 3600s, gateway Parquet verified. Timing/operability alone is not a score or matched improvement. Stop on missing evidence, unsupported fixed-frame labels, source drift, any increased refusal, or any time/format failure. Estimate ~41–55 minutes, hard cap 60. One private offline GPU write only after same-competition census and live account no-pay reservation/budget gates. No submission from this workflow.
+- GGA-17/18 remain BLOCKED pending actual refused/malformed inputs; attributed reproduction remains blocked on independently verified exact scorer revision and license/mount clearance. Never retry an uncertain write.
+
 ## Dot V2 · 2026-12-18 20:30 MYT — GGA-20 CPU frame-budget test passed; four-game run not started
 
 - Round `GGA-20261218-2030`, task `6b1982141830819196d1d8b0ebc6d741`, rules HEAD `15fa4dc78701ef45831fb935f689b415a64f6222`. [Actions #50295432935 / job 155135871925](https://github.com/kolihhan/gga-kaggle/actions/runs/50295432935/job/155135871925), commit `7e53ec5490cc2ef6a86d8da3a8dca006cda63d12`; first repo check 20:29:23 MYT. No other repo Actions queued/in progress; competition-scoped check found 7 owned kernels with 0 nonterminal/unknown. GGA-19B remains COMPLETE; #59900039 0.138 COMPLETE, today’s MYT ledger empty at 20:29:31.
