@@ -2,6 +2,13 @@
 > **Dot V2 · 2026-12-18 MYT** 执行前先读 [CONTEXT.md](CONTEXT.md) 的 Dot V2 执行顺序和 Ready840 回执检查。原单未明只对账，禁止重复启动。 保留原排程与授权。
 
 
+## Dot V2 · 2026-12-18 17:30 MYT scheduled — GGA-19B RUNNING (WAIT)
+
+- Task `6b1982141830819196d1d8b0ebc6d741`, round `GGA-20261218-1730`. Rules HEAD `c83fab60e0cac1ccba05a0d5ccdb09822924e808`; [read-only Actions #50266558402 / job 155037965948](https://github.com/kolihhan/gga-kaggle/actions/runs/50266558402/job/155037965948), commit `e83fbea8773c8e587143a5934c6782f883ba1fdc`. First recorded action **17:28:54 MYT by GitHub log** (planned 17:30). Repository-wide queued/in_progress checks found no other Actions. Native canonical [GGA-19B](https://www.kaggle.com/code/kolihhan/gga-exp19b-ready840-hold-continuity-20261218) reported **RUNNING at 17:28:59 MYT**. The exact pinned `dot_receipt_19b.py` classified the authenticated aggregate as **WAIT**. Native numeric version/environment/terminal metrics not yet proved; no game outcomes reported. Last (older) receipt was QUEUED.
+- Existing official **#59900039 COMPLETE, 0.138**. No new kernel, experiment or official submission from this check; GPU attributable to readback zero, 19B GPU consumption not yet known. Legitimate wait on the original in-flight notebook, not a productive experiment or failure. No current user action.
+- Next: only read the original until terminal, then apply the same pinned receipt checker to exact version and safe four-game output; no promotion without format, startup, total time and environment evidence. GGA-13 (actor seam), GGA-17 (actual refusals), GGA-18 (actual malformed tools) remain BLOCKED pending inputs; none was promoted to READY. Do not start a competing run.
+
+
 ## 2026-12-18 · 16:30 MYT — GGA-19B native receipt resolved, QUEUED
 
 - [Read-only Actions #50257677216 / job 155008246456](https://github.com/kolihhan/gga-kaggle/actions/runs/50257677216/job/155008246456), commit `8640e666c14a719da9dcded449c0c688899cc914`: 16:32:16 MYT repo-wide Actions census excluding this lookup had no other queued/in_progress runs. At 16:32:24 MYT, exact native CLI status for [canonical GGA-19B](https://www.kaggle.com/code/kolihhan/gga-exp19b-ready840-hold-continuity-20261218) was **QUEUED**; unscoped owner listing returned 50 rows and corroborated one candidate. Alternate hyphenated slug did not resolve. Prior one-write response reported version 1; native lookup did not independently supply numeric kernel/version IDs. The 15:31 filtered no-match was not proof of rejection. No second GPU/notebook write, no new official submission. Previous official **#59900039 = 0.138 COMPLETE** confirmed; no game results yet.
