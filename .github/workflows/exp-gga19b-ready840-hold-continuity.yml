@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   practice:
-    if: github.run_number == 1 && github.run_attempt == 1
+    if: github.run_number == 2 && github.run_attempt == 1
     runs-on: ubuntu-24.04
     timeout-minutes: 77
     steps:
@@ -209,6 +209,7 @@ jobs:
           cat > launch.py <<'PY'
           """Launch only the authorized private GGA smoke. Never submits or retries a write."""
           import csv
+          import re
           import hashlib
           import json
           from pathlib import Path
