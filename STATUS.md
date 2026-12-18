@@ -4,6 +4,11 @@
 
 
 
+## Dot V2 · 2026-12-18 22:30 MYT — GGA-21 preregistration
+
+- Round `GGA-20261218-2230`, task `6b1982141830819196d1d8b0ebc6d741`; rules HEAD `09f7868e8473fcd234536a492bc5986669f94630`. GGA-21 tests only the ordinary coach's oldest-history threshold **8.0 → 6.0 seconds**, from the same frozen Ready840. Use the alternative only on two-history-frame requests, with identical count, nearest frame, and current frame; otherwise use original. No single-game policy, fixed-label edits, frame drops, model changes or new mounts. More recent older context may better reflect the active scene without increasing input size.
+- Four public samples, cap 60 minutes whole session and 600 seconds counted per game; require same-version 4/4 completed, no refusals, intact gateway Parquet and at least one changed request; report per-game turns/refusals/init/gameplay/cleanup. Stop on static literal/time-label ambiguity, source drift, quota uncertainty, failed rollback, missing receipt, unsupported output, no activation or time/refusal gate failure. No claim of score or comparative gameplay gain absent appropriate evidence. One private offline run only with live budget and no competing runs. No submission.
+
 ## Dot V2 · 2026-12-18 21:30 MYT — GGA-20 four-game validation preregistration
 
 - Round `GGA-20261218-2130`, task `6b1982141830819196d1d8b0ebc6d741`; rules HEAD `5d44348e5931d3c225b0eb507b59fc0f8552b068`. GGA-20 candidate only: remove the oldest ordinary coach history frame when two distinct previous frames exist. Preserve nearest, NOW, transition behavior, order, model, mounts, image, gateway, official code branch and sample time budget. Prior CPU contract: 386 paired cases, 375 changes, 0 invariant failures.
