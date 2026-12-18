@@ -1,5 +1,5 @@
 name: GGA-19B V2 original receipt only
-# Exact original receipt, scheduled 2026-12-18 18:30 MYT.
+# Use a version-bound terminal receipt, not the latest unversioned logs.
 on:
   push:
     branches: [research/gga-kaggle-access-20261209]
@@ -81,7 +81,7 @@ jobs:
           from datetime import datetime, timezone, timedelta
           from pathlib import Path
           from kaggle import api
-          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest, ApiListKernelSessionOutputRequest
           path=Path('dot_receipt_19b.py')
           b=path.read_bytes()
           assert hashlib.sha1(f'blob {len(b)}\0'.encode()+b).hexdigest()=='67229ace897bb06a692aba4af9461ee2c10fc52e'
@@ -117,22 +117,31 @@ jobs:
           print('dated_receipts='+json.dumps(sorted(set(ids))),flush=True)
           if state in {'COMPLETE','ERROR','FAILED','CANCELED','CANCELLED'}:
               try:
-                  r=ApiGetKernelRequest()
-                  r.user_name,r.kernel_slug,r.version_label='kolihhan',target.split('/')[1],'v1'
+                  status_req=ApiGetKernelRequest()
+                  status_req.user_name,status_req.kernel_slug,status_req.version_label='kolihhan',target.split('/')[1],'v1'
+                  output_req=ApiListKernelSessionOutputRequest()
+                  output_req.user_name,output_req.kernel_slug,output_req.version_label='kolihhan',target.split('/')[1],'v1'
                   with api.build_kaggle_client() as c:
-                      d=json.loads(c.kernels.kernels_api_client.get_kernel(r).to_json())
-                  def safe_id(keys):
-                      for k in keys:
-                          v=d.get(k)
-                          if str(v).isdigit() and 0<int(v)<10**15: return int(v)
-                      return None
-                  v=safe_id(('versionNumber','currentVersionNumber'))
-                  kn=safe_id(('kernelId','id'))
-                  ref=str(d.get('ref') or d.get('kernelRef') or '').lower().strip('/')
-                  receipt['version_verified']=v==1 and ref==target
-                  print('original_version='+json.dumps(dict(native_kernel_id=kn,version=v,exact_version_verified=receipt['version_verified'])),flush=True)
-              except Exception as e: print('version_read='+type(e).__name__,flush=True)
-              log=call('kernels','logs',target)
+                      svc=c.kernels.kernels_api_client
+                      meta=svc.get_kernel(status_req)
+                      out=svc.list_kernel_session_output(output_req)
+                  blob=getattr(meta,'blob',None)
+                  receipt['version_verified']=bool(blob)
+                  log=getattr(out,'log',None)
+                  print('requested_v1_source='+str(bool(blob)).lower(),flush=True)
+                  names=[getattr(x,'name','') or getattr(x,'file_name','') for x in (getattr(out,'files',None) or [])]
+                  print('v1_contains_parquet='+str('submission.parquet' in names).lower(),flush=True)
+                  if isinstance(log,str):
+                      print('log_shape='+json.dumps(dict(bytes=len(log.encode()),lines=len(log.splitlines()),json_array=log.lstrip().startswith('[')),sort_keys=True),flush=True)
+                      try:
+                          j=json.loads(log)
+                      except (ValueError,TypeError): j=None
+                      if isinstance(j,list):
+                          log='\n'.join(str(e.get('data','')) for e in j if isinstance(e,dict) and e.get('stream_name') in ('stdout','stderr'))
+                  else: log=None
+              except Exception as e:
+                  log=None
+                  print('version_bound_failure='+type(e).__name__,flush=True)
               if log is not None:
                   # Parse emitted JSON only, never source lines or raw competition logs.
                   rowmap={}; duplicates=set()
