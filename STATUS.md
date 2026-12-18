@@ -1,8 +1,11 @@
 # GGA current status
 > **Dot V2 · 2026-12-18 MYT** 执行前先读 [CONTEXT.md](CONTEXT.md) 的 Dot V2 执行顺序和 Ready840 回执检查。原单未明只对账，禁止重复启动。 保留原排程与授权。
 
+## Dot V2 · 2026-12-19 01:30 MYT — GGA-22 preregistration
 
-
+- Round `GGA-20261219-0130`, task `6b1982141830819196d1d8b0ebc6d741`, input HEAD `42cb345ded649ed74467d02483202d16f4b76d8d`, work began 01:30 MYT. Candidate: on the same pinned Ready840, append one generic evidence-priority sentence only to the actor's `MANAGER.generate(SYSTEM_ACT,...)` request in `QwenAgent._step`: when coach plan and current frame conflict, use the current frame. Coach, history, model, runtime and all four public sample budgets stay fixed. Why: delayed-coach replay showed stale actions +81 under a different sequencing change; this tests arbitration at action selection, not expiry or the failed GGA-21 history edit.
+- Gate: single exact AST match, reversible diff, unchanged baseline build hashes, preserved attribution and gateway. Fixed stage markers identify startup gates without raw game data. Before any native write check whole-repo concurrency, exact previous V1 terminal, owned kernels and same-day receipts plus free quota, no paid scaling or reservation, reset/divisor and 60-minute budget in this file. One private offline save only; no retry, no submission. Expected 41–55 min, hard cap 60 min. Require exact COMPLETE, four public sample receipts with nonzero callbacks, no nonterminal refusals, documented official time bounds and intact Parquet. Stop on any failed gate, unverified timing, or no measurable comparative evidence. Four practice runs are operability evidence, not an improvement or an official score; later promotion requires the normal submission gates and official evaluation.
+- Queue: GGA-22 is the candidate in execution preflight, not counted as launched until an exact receipt. GGA-17 retry-backoff and GGA-18 retry-schema remain BLOCKED on real representative refusal/malformed inputs; attributed reproduction remains BLOCKED pending exact score/version and licenses. Ready target of 3 not met; no invented ready entries. GGA-21 is terminal ERROR and not reused.
 
 ## Dot V2 · 2026-12-19 00:30 MYT — GGA-21 V1 is terminal ERROR
 
