@@ -1,5 +1,11 @@
 # GGA current status
 
+## 2026-12-18 12:33 MYT · GGA-14 finished; retire both short-expiry rules
+
+- [GGA-14 Actions #50225383088](https://github.com/kolihhan/gga-kaggle/actions/runs/50225383088/job/154902544358), commit `0dc7e2a2a3344346e0edc902f96b0026cf041a33`: repo-wide queued/in-progress gate passed; prelaunch at 12:32 MYT found 27.23/30h free GPU remaining, resets Dec 19 08:00 MYT, paid scaling off, no current-MYT-day submissions. Actual private offline CPU kernel **152980365 V1**, READY/COMPLETE verified 12:33, GPU consumed 0, no submission.
+- On the 32,768 matched synthetic decisions (correct / stale / abstain), TTL8 control **16,939 / 15,367 / 462**; adaptive expiry **14,705 / 12,893 / 5,170**; deterministic TTL4 reference replay **9,459 / 7,533 / 15,776**. Adaptive cuts stale −2,474 but correct falls −2,234 (−6.82 pp); steady correct 6,372→5,501 (−10.63 pp), violating the ≤2 pp per-regime stop. TTL4 reference replay also fails; retire both, do not use the replay as GGA-12's original missing output. This is synthetic policy mechanism evidence, no four-game or official improvement. Latest official score remains 0.138 (#59900039); no verified attributed submission candidate as of this check.
+- Next priority: GGA-13 only if an approved pinned two-frame seam exists and matches the gate; otherwise GGA-15 after confirming a Playwright-present public harness, followed by GGA-16 (queue/gates below). Check highest exact-version readable/licensed public candidate separately before any native attributed submission.
+
 ## 2026-12-18 12:30 MYT · GGA-12 completed, GGA-14 preregistered
 
 - [GGA-12](https://github.com/kolihhan/gga-kaggle/actions/runs/50218282024/job/154879314879) accepted private CPU kernel **152970833 V1**; Kaggle reported COMPLETE at 11:36:14 MYT, but the notebook log adapter returned no validated outcome rows. Do not rerun this version or infer efficacy. Same log establishes GGA-11's exact missing module: `playwright`; no GGA-11 game result. Last verified official receipt #59900039 = 0.138; GGA-12 preflight saw no MYT-day receipt at 11:35.
