@@ -4,6 +4,12 @@
 
 
 
+## Dot V2 · 2026-12-18 23:30 MYT — GGA-21 owner catalog could not verify original V1
+
+- Round `GGA-20261218-2330`, task `6b1982141830819196d1d8b0ebc6d741`, rules HEAD `6f3828cca9468878baeb8f192abf2141b621bd4d`. [Actions #50327495682/job 155246146267](https://github.com/kolihhan/gga-kaggle/actions/runs/50327495682/job/155246146267), commit `5bf21d9abe6dc3e4b494b55fffbace4a7f9975cb`: other queued/in-progress Actions **0/0** at 23:32:01–02 MYT. At 23:32:08, exhausted the pagination exposed by SDK in the competition catalog (**7 rows, 1 page**) and unscoped owner catalog (**50 rows, 1 page**). The SDK supplied no continuation token; this is not proof that the entire account lacks the notebook. Neither scope yielded a unique qualifying original identity (`unique_exact_native_v1_unconfirmed`). Exact status/output calls never ran. This is read-path evidence, not proof of a rejected launch or of paid usage.
+- **BLOCKED / RECONCILE.** Retain sole 22:36 V1 save attempt. Actual native state, official four-game results, actual GPU usage and current quota UNKNOWN. No re-save, competing GPU, new experimental launch or submission, and no duplicate catalog run. Prior official **0.138 #59900039**, not re-polled. One read-path failure; zero new validated conclusions and no user intervention received.
+- Recovery: owner may check [the expected private GGA-21 notebook](https://www.kaggle.com/code/kolihhan/gga-exp21-ready840-coach-horizon-20261218) under the account, and provide V1 status and the canonical URL from My Work if the expected slug differs. No token or data needed. If inaccessible, reconcile the exact response/owner receipt without another save before any new write. No public reproduction admitted; do not spend a formal slot without exact revision/terms evidence.
+
 ## Dot V2 · 2026-12-18 22:30 MYT — GGA-21 preregistration
 
 - Before save: Actions #50316966057; remaining free 1583.143 min, reset 2026-12-19T00:00:00+00:00, divisor 1, day allowance 1583.143 min, 60 min cap; paid scaling off, no GPU reservation, competition kernels terminal; checked 2026-12-18T14:36:01.339930+00:00.
