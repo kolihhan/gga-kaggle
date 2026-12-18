@@ -1,0 +1,44 @@
+name: GGA-19B exact native receipt reconciliation (read only)
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/exp-gga19b-reconcile-only.yml]
+permissions: {}
+jobs:
+  readback:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: List and verify only the existing GGA-19B receipt
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -u - <<'PY'
+
+          import json,re,subprocess
+          from kaggle import api
+          coll=[]
+          for q in ("gga-exp19", "hold-continuity-20261218"):
+              rows=api.kernels_list(mine=True,search=q,page_size=50)
+              assert isinstance(rows,list) and len(rows)<50,"receipt_catalog_unknown"
+              for v in rows:
+                  d=json.loads(v.to_json())
+                  raw=str(d.get("ref") or getattr(v,"ref","") or "").strip().lower()
+                  raw=re.sub(r"^(?:https://(?:www\.)?kaggle\.com)?/?code/","",raw).strip("/")
+                  title=str(d.get("title") or getattr(v,"title",""))
+                  title_ok=re.sub("[^a-z0-9]","",title.lower())=="ggaexp19bready840holdcontinuity20261218"
+                  if (title_ok or re.fullmatch(r"kolihhan/gga-exp19-?b-ready840-hold-continuity-20261218",raw)) and re.fullmatch(r"kolihhan/[a-z0-9-]+",raw):
+                      vraw=d.get("kernelId") or d.get("id") or getattr(v,"id",None)
+                      ver=d.get("versionNumber") or d.get("currentVersionNumber")
+                      coll.append((raw,str(vraw) if str(vraw).isdigit() else None,str(ver) if str(ver).isdigit() else None))
+          idx={r:(i,v) for r,i,v in coll}
+          assert len(idx)==1,"canonical_gga19b_absent_or_ambiguous_no_relaunch"
+          ref,(kid,version)=next(iter(idx.items()))
+          check=subprocess.run(["kaggle","kernels","status",ref],capture_output=True,text=True,timeout=25)
+          assert check.returncode==0,"native_ref_status_unavailable"
+          m=re.search(r'\b(QUEUED|PENDING|RUNNING|COMPLETE|COMPLETED|ERROR|FAILED|CANCELLED|CANCELED|ABORTED)\b',check.stdout,re.I)
+          assert m,"native_state_unknown"
+          print("gga19b_native_reconciliation="+json.dumps(dict(ref=ref,kernel_id=kid,version=version,status=m.group(1).upper())),flush=True)
+          PY
