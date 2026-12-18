@@ -1,0 +1,112 @@
+name: GGA public source and account preflight
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/exp-gga-source-preflight-20261218.yml]
+permissions:
+  actions: read
+concurrency:
+  group: gga-research-single
+  cancel-in-progress: false
+jobs:
+  preflight:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check other queued and active Actions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress; do
+            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[] | [.id,.status,.name] | @tsv' \
+              | awk -F '\t' -v own="$GITHUB_RUN_ID" '$1 != own && $1 ~ /^[0-9]+$/ {print "other_action_id=" $1 " state=" $2}'
+          done
+      - name: Install the approved pinned readback client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Check Kaggle and read public sources as data, never execute them
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          cd "$RUNNER_TEMP"
+          python -u - <<'PY'
+          import csv, hashlib, io, json, re, subprocess, tempfile
+          from datetime import datetime, timedelta, timezone
+          from pathlib import Path
+          from kaggle import api
+          competition = 'generalist-gaming-agent'
+          ref_re = re.compile(r'^[a-z0-9_-]+/[a-z0-9_-]+$', re.I)
+          def call(*argv):
+              p = subprocess.run(['kaggle', *argv], capture_output=True, text=True, timeout=28)
+              return p.returncode, p.stdout
+          def refs(out):
+              return [x['ref'] for x in csv.DictReader(io.StringIO(out)) if ref_re.fullmatch(x.get('ref') or '')]
+          try:
+              q = api.quota_view().gpu_quota
+              balance = q.total_time_allowed - q.time_used - (q.time_reserved or timedelta(0))
+              reset = {}
+              for k, v in json.loads(q.to_json()).items():
+                  if re.fullmatch(r'(reset(Time|Date|At)?|nextReset(Time|Date|At)?|periodEnd(Time|Date|At)?)', k, re.I) and isinstance(v,str):
+                      try: reset[k] = datetime.fromisoformat(v.replace('Z', '+00:00')).isoformat()
+                      except ValueError: pass
+              print(json.dumps(dict(utc=datetime.now(timezone.utc).isoformat(),gpu_remaining_minutes=round(balance.total_seconds()/60,2),paid_scaling=q.is_pay_to_scale_enabled,reset=reset)))
+          except Exception as ex:
+              print('quota_unverified_class='+type(ex).__name__)
+          try:
+              rc, out = call('kernels','list','--mine','--search','gga','--csv','--page-size','50')
+              own = [x for x in refs(out) if x.lower().startswith('kolihhan/')]
+              print(f'owned_catalog_rc={rc} owned_gga_matches={len(own)} max_page=50')
+              for ref in own[:50]:
+                  code, state = call('kernels','status',ref)
+                  status = re.search(r'\b(complete|completed|succeeded|success|error|failed|cancelled|canceled|queued|running|pending)\b',state,re.I)
+                  print('owned_status', ref, status.group(1).upper() if code==0 and status else 'UNKNOWN')
+          except subprocess.TimeoutExpired:
+              print('owned_census_partial=true')
+          try:
+              rc, out = call('competitions','submissions','-c',competition,'--csv')
+              rows = list(csv.DictReader(io.StringIO(out)))
+              today = datetime.now(timezone(timedelta(hours=8))).date()
+              count, unresolved = 0, 0
+              for row in rows:
+                  try:
+                      raw=(row.get('date') or row.get('Date') or '').replace('Z','+00:00')
+                      dt=datetime.fromisoformat(raw)
+                      if dt.tzinfo is None: dt=dt.replace(tzinfo=timezone.utc)
+                      count+=dt.astimezone(timezone(timedelta(hours=8))).date()==today
+                  except ValueError: unresolved+=1
+              print(f'submissions_cli_rc={rc} returned={len(rows)} today_myt_parsed={count} unparsed_dates={unresolved}')
+          except subprocess.TimeoutExpired: print('submissions_unverified_timeout=true')
+          candidates = ['dennis6886/gga-agent-qwen-actor-and-background-coach','ozertuu/gga-agent-0-429']
+          for author in ('lopure','yasunori'):
+              try:
+                  rc,out=call('kernels','list','--competition',competition,'--user',author,'--csv')
+                  hits=[x for x in refs(out) if x.split('/')[0].lower()==author]
+                  print('author_lookup',author,'rc',rc,'matches',len(hits))
+                  candidates.extend(hits[:3])
+              except subprocess.TimeoutExpired: print('author_lookup_timeout',author)
+          for ref in dict.fromkeys(candidates):
+              try:
+                  with tempfile.TemporaryDirectory() as d:
+                      rc,_=call('kernels','pull',ref,'-m','-p',d)
+                      p=[x for x in Path(d).iterdir() if x.suffix in {'.ipynb','.py'} and x.is_file() and x.stat().st_size<=12_000_000]
+                      if rc or len(p)!=1:
+                          print('pull_unreadable',ref,'rc',rc,'source_file_count',len(p)); continue
+                      b=p[0].read_bytes()
+                      mp=Path(d)/'kernel-metadata.json'
+                      md=json.loads(mp.read_bytes()) if mp.is_file() and mp.stat().st_size<1_000_000 else {}
+                      nb=json.loads(b) if p[0].suffix=='.ipynb' else {}
+                      kg=nb.get('metadata',{}).get('kaggle',{})
+                      report=dict(ref=ref, sha256=hashlib.sha256(b).hexdigest(), bytes=len(b), code_cells=sum(c.get('cell_type')=='code' for c in nb.get('cells',[])), mount_count=len(kg.get('dataSources') or []))
+                      for key in ('id','versionNumber','scriptVersionId','dockerImageVersionId'):
+                          if type(kg.get(key)) is int: report[key]=kg[key]
+                      for key in ('isInternetEnabled','isGpuEnabled'):
+                          if type(kg.get(key)) is bool: report[key]=kg[key]
+                      lid=md.get('license') or md.get('license_id')
+                      if isinstance(lid,str) and re.fullmatch(r'[a-zA-Z0-9 ._+-]{1,64}',lid): report['license_hint']=lid
+                      print('public_pull '+json.dumps(report, sort_keys=True, ensure_ascii=True))
+              except (subprocess.TimeoutExpired, ValueError, TypeError, OSError) as ex:
+                  print('pull_unreadable',ref,'error_class',type(ex).__name__)
+          PY
