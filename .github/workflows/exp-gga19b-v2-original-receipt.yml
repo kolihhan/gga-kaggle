@@ -1,4 +1,5 @@
 name: GGA-19B V2 original receipt only
+# Exact original receipt, scheduled 2026-12-18 18:30 MYT.
 on:
   push:
     branches: [research/gga-kaggle-access-20261209]
@@ -10,7 +11,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   receipt:
-    if: github.run_number == 1 && github.run_attempt == 1
+    if: github.run_attempt == 1
     runs-on: ubuntu-24.04
     timeout-minutes: 7
     steps:
@@ -84,7 +85,7 @@ jobs:
           path=Path('dot_receipt_19b.py')
           b=path.read_bytes()
           assert hashlib.sha1(f'blob {len(b)}\0'.encode()+b).hexdigest()=='67229ace897bb06a692aba4af9461ee2c10fc52e'
-          print('rules_head=c83fab60e0cac1ccba05a0d5ccdb09822924e808', flush=True)
+          print('rules_head=2e84cb6b7c5f098fa76f3d481037e0c46c508179', flush=True)
           target='kolihhan/gga-exp19b-ready840-hold-continuity-20261218'
           def call(*args):
               try:
