@@ -1,0 +1,99 @@
+name: GGA-13 exact actor request trace
+# Use a version-bound terminal receipt, not the latest unversioned logs.
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/exp-gga13-actor-request-trace.yml]
+permissions:
+  actions: read
+concurrency:
+  group: gga-receipt-reconciliation
+  cancel-in-progress: false
+jobs:
+  receipt:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - name: Check all repository active Actions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for s in queued in_progress; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$s&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do
+              if [ "$id" != "$GITHUB_RUN_ID" ]; then echo "other_active=$id"; exit 1; fi
+            done
+            echo "repo_${s}_other=none"
+          done
+      - run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Read latest GGA native receipt and official ledger
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          cd "$RUNNER_TEMP"
+          python -u - <<'PY'
+          import csv, io, hashlib, json, math, re, subprocess, sys
+          from datetime import datetime, timezone, timedelta
+          from pathlib import Path
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest, ApiListKernelSessionOutputRequest
+          target='kolihhan/gga-exp19b-ready840-hold-continuity-20261218'
+          def call(*args):
+              try:
+                  p=subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=24)
+                  return p.stdout if p.returncode==0 else None
+              except subprocess.TimeoutExpired:
+                  return None
+          raw=call('kernels','status',target)
+          m=re.search(r'\b(QUEUED|RUNNING|PENDING|COMPLETE|COMPLETED|ERROR|FAILED|CANCELLED|CANCELED)\b',raw or '',re.I)
+          state=m.group(1).upper() if m else 'UNKNOWN'
+          if state=='COMPLETED': state='COMPLETE'
+          receipt={'exact_match':state!='UNKNOWN','native':state,'version_verified':False,'environment_verified':False,'gateway_parquet':False,'startup_ok':False,'total_time_ok':False,'rows':[],'replacements':None}
+          print('native='+json.dumps(dict(ref=target,status=state,checked=datetime.now(timezone.utc).isoformat())),flush=True)
+          ledger=call('competitions','submissions','generalist-gaming-agent','-v','-q')
+          ids=[]
+          if ledger:
+              now=datetime.now(timezone(timedelta(hours=8))).date()
+              for r in csv.DictReader(io.StringIO(ledger)):
+                  sid=r.get('ref') or ''
+                  if not sid.isdigit(): continue
+                  status=r.get('status') or ''
+                  score=r.get('publicScore') or ''
+                  if sid=='59900039':
+                      print('official_original='+json.dumps(dict(id=sid,status=status if re.fullmatch('[A-Za-z_.]{1,48}',status) else 'UNKNOWN',score=score if re.fullmatch('[0-9.]{1,16}',score) else None)),flush=True)
+                  try:
+                      d=datetime.fromisoformat(r.get('date','').replace('Z','+00:00'))
+                      if (d if d.tzinfo else d.replace(tzinfo=timezone.utc)).astimezone(timezone(timedelta(hours=8))).date()==now: ids.append(sid)
+                  except ValueError: pass
+          print('dated_receipts='+json.dumps(sorted(set(ids))),flush=True)
+          assert state not in ('QUEUED','RUNNING','PENDING','UNKNOWN') and ledger, 'original_running_or_receipts_unknown'
+          PY
+      - name: Inspect exact public baseline without executing its code
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --disable --proto '=https' --tlsv1.2 --fail --silent --show-error --location --max-time 30 https://www.kaggle.com/kernels/scriptcontent/378721190/download -o source.ipynb
+          python3 - <<'PY'
+          import ast, hashlib, json, re
+          from collections import Counter
+          from pathlib import Path
+          b=Path('source.ipynb').read_bytes()
+          assert hashlib.sha256(b).hexdigest()=='489780498b9a9a18b378b7fa6b7325aae7647662e4d5d34b38a4d1364965186c'
+          print('source_exact_378721190=true')
+          cells=json.loads(b)['cells']
+          for i, cname, methods in [(13,'QwenAgent',('_step','_plan_request','_plan_images')),(10,'FlashNextBackend',('generate','_converse'))]:
+              s=''.join(cells[i]['source'])
+              if s.startswith('%%writefile '): s=s.split('\n',1)[1]
+              c=next(c for c in ast.parse(s).body if isinstance(c,ast.ClassDef) and c.name==cname)
+              for name in methods:
+                  f=next(f for f in c.body if isinstance(f,(ast.FunctionDef,ast.AsyncFunctionDef)) and f.name==name)
+                  for n in sorted(ast.walk(f),key=lambda n:getattr(n,'lineno',0)):
+                      if not isinstance(n,(ast.Assign,ast.AnnAssign,ast.Return,ast.Call)): continue
+                      v=ast.unparse(n)
+                      if re.search(r'\b(image|images|frames|screenshots|messages|generate|_converse|image_url|_plan_images|content)\b',v,re.I):
+                          print('frame_trace='+json.dumps([i,cname,name,n.lineno,v[:400]]))
+          PY
