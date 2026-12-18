@@ -1,0 +1,32 @@
+name: GGA-15 read same terminal error
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/exp-gga15-read-terminal-error.yml]
+permissions: {}
+jobs:
+  read:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Read exact terminal CPU kernel and print safe failure category
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          python - <<'PY'
+          import re,subprocess
+          ref='kolihhan/gga-exp15-real-harness-hold-cpu-20261218'
+          a=subprocess.run(['kaggle','kernels','status',ref],capture_output=True,text=True,timeout=25)
+          m=re.search(r'\b(error|failed|complete|completed|running|queued)\b',a.stdout,re.I)
+          print('native_status='+ (m.group(1).lower() if a.returncode==0 and m else 'unknown'))
+          b=subprocess.run(['kaggle','kernels','logs',ref],capture_output=True,text=True,timeout=40)
+          s=b.stdout+'\n'+b.stderr
+          kinds=('SyntaxError','IndentationError','ModuleNotFoundError','FileNotFoundError','AssertionError','RuntimeError','CalledProcessError','TimeoutExpired','PermissionError','Exceeded time limit','offline_chromium_not_verified','playwright_wheel_absent_or_ambiguous','python_asset_not_exact','required_public_tool_schema_missing')
+          print('failure_categories='+','.join(i for i in kinds if i in s))
+          for name in re.findall(r"ModuleNotFoundError: No module named ['\"]([A-Za-z0-9_.]+)['\"]",s):
+              print('missing_package='+name)
+          print('log_cli_rc='+str(b.returncode))
+          PY
