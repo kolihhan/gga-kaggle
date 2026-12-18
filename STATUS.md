@@ -2,6 +2,14 @@
 > **Dot V2 · 2026-12-18 MYT** 执行前先读 [CONTEXT.md](CONTEXT.md) 的 Dot V2 执行顺序和 Ready840 回执检查。原单未明只对账，禁止重复启动。 保留原排程与授权。
 
 
+
+## Dot V2 · 2026-12-18 19:30 MYT — GGA-13 retired at source gate; no experiment launch
+
+- Round `GGA-20261218-1930`, task `6b1982141830819196d1d8b0ebc6d741`, rules HEAD `b0d01d5459a05b5257e5e2d13826be8f121061fd`. [Actions #50286060426 / job 155104223914](https://github.com/kolihhan/gga-kaggle/actions/runs/50286060426/job/155104223914), commit `a9c9885fb2b248a8675f5fb8e1ec71a6964eb96f`, evidence from 19:29:54 MYT: zero other queued/in-progress repository Actions. At 19:29:59 MYT original 19B was native COMPLETE, not rerun; this round did not census every private kernel, so no claim of full Kaggle idleness. Official #59900039 still **0.138 COMPLETE** and dated ledger returned zero at 19:30. No official submission.
+- Exact public V21 `378721190`, notebook content SHA256 `489780498b9a9a18b378b7fa6b7325aae7647662e4d5d34b38a4d1364965186c`: cell 13 actor `_step` calls `MANAGER.generate(SYSTEM_ACT, [img], …)` at line 1747, i.e., one image argument. Prior frames feed motion/history; the separate coach path builds the multi-image input in `_plan_request` / `_plan_images`. Reversing an actor pair is not implementable on this version. Close the GGA-13 actor-order item; do not substitute coach behavior under the same hypothesis.
+- Main **FAILED (no experiment launched)**, not a benchmark or improvement; 0 new experimental launches, 0 formal submissions, no GPU used by this Actions source check, 0 new technical run failures, 0 user interventions. GGA-17/18 still lack real failure examples. Next: qualify a different single variable against the real coach interface, such as presentation order with explicit timestamps and consistent text/image ordering; use a CPU test of the extracted pinned request contract first, then the genuine 4-game harness only if conditions and quota allow. No attributed submission without exact scoring and licence evidence.
+
+
 ## Dot V2 · 2026-12-18 18:30 MYT scheduled — GGA-19B V1 complete, rejected
 
 - Round `GGA-20261218-1830`, task `6b1982141830819196d1d8b0ebc6d741`, rules HEAD `2e84cb6b7c5f098fa76f3d481037e0c46c508179`. [Canonical lookup #50276225379](https://github.com/kolihhan/gga-kaggle/actions/runs/50276225379/job/155070759177) first executed **18:28:25 MYT**, found 0 other queued/in-progress Actions, and confirmed the original kernel COMPLETE; unversioned read did not establish metrics. [Exact V1 SDK receipt #50276357330](https://github.com/kolihhan/gga-kaggle/actions/runs/50276357330/job/155071205082), commit `c68a00782ccb964cf657db82d05d4c16ce651d41`, used `version_label=v1` and parsed the structured session-log stream; checker returned **STOP**.
