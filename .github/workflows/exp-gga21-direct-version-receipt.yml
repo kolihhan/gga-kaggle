@@ -1,0 +1,67 @@
+name: GGA-21 direct original V1 receipt
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/exp-gga21-direct-version-receipt.yml]
+permissions:
+  actions: read
+jobs:
+  readback:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check whole-repository in-flight Actions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for state in queued in_progress; do
+            active=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id' | grep -vx "$GITHUB_RUN_ID" || true)
+            printf '%s_other_count=%s\n' "$state" "$(printf '%s' "$active" | grep -c . || true)"
+          done
+      - run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Read the existing expected slug at exact V1, without catalog or write
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json
+          from datetime import datetime, timezone
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelSessionStatusRequest, ApiListKernelSessionOutputRequest
+          ref='kolihhan/gga-exp21-ready840-coach-horizon-20261218'
+          print('observed_at='+datetime.now(timezone.utc).isoformat())
+          print('rules_head=2da5fffbd96457454bc20923f8f97e17f88430e5')
+          print('direct_version_lookup ref='+ref+' version=v1')
+          req=ApiGetKernelSessionStatusRequest()
+          req.user_name, req.kernel_slug, req.version_label=ref.split('/')[0],ref.split('/')[1],'v1'
+          with api.build_kaggle_client() as k:
+              svc=k.kernels.kernels_api_client
+              try:
+                  state=svc.get_kernel_session_status(req).status.name
+              except Exception as exc:
+                  print('status_read_failed='+type(exc).__name__+' http='+str(getattr(getattr(exc,'response',None),'status_code',None)))
+                  raise SystemExit(2)
+              print('exact_native_state='+state,flush=True)
+              if state not in {'COMPLETE','ERROR','CANCEL_ACKNOWLEDGED','CANCELED','CANCELLED'}: raise SystemExit(0)
+              q=ApiListKernelSessionOutputRequest()
+              q.user_name,q.kernel_slug,q.version_label=req.user_name,req.kernel_slug,req.version_label
+              try:
+                  raw=svc.list_kernel_session_output(q).log
+              except Exception as exc:
+                  print('output_read_failed='+type(exc).__name__+' http='+str(getattr(getattr(exc,'response',None),'status_code',None)))
+                  raise SystemExit(3)
+          try: events=json.loads(raw or '')
+          except ValueError: events=None
+          blob='\n'.join(str(r.get('data','')) for r in events if isinstance(r,dict) and r.get('stream_name') in ('stdout','stderr')) if isinstance(events,list) else raw or ''
+          keys={'asteroid_capitalist','blarglike','cavebots','off_line'}
+          for l in blob.splitlines():
+              if l.strip()=='official_local_gateway_parquet_verified': print('gateway_parquet_verified=true')
+              if 'GGA21' not in l or '{' not in l: continue
+              try: row=json.loads(l[l.index('{'):])
+              except ValueError: continue
+              if not isinstance(row,dict) or row.get('game') not in keys: continue
+              fields=['turns','refused','wall_seconds','init_seconds','gameplay_seconds','cleanup_seconds','coach_history_changes']
+              if not all(type(row.get(f)) in (int,float) and 0<=row[f]<1e8 for f in fields): continue
+              print('sample='+json.dumps({'game':row['game'],**{f:row[f] for f in fields}}),flush=True)
+          PY
