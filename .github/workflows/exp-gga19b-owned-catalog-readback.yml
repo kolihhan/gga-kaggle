@@ -1,0 +1,108 @@
+name: GGA-19B owned-catalog receipt reconciliation
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/exp-gga19b-owned-catalog-readback.yml]
+permissions:
+  actions: read
+concurrency:
+  group: gga-receipt-reconciliation
+  cancel-in-progress: false
+jobs:
+  readback:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - name: Check full-repository active Actions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for status in queued in_progress; do
+            other=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$status&per_page=100" --jq '.workflow_runs[].id' | grep -vx "$GITHUB_RUN_ID" || test "${PIPESTATUS[0]}" = 0)
+            printf 'repo_%s_other=%s\n' "$status" "${other:-none}"
+          done
+      - run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Read exact refs and unscoped owned notebook pages without a keyword filter
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import csv,io,json,re,subprocess
+          from kaggle import api
+          target={'kolihhan/gga-exp19b-ready840-hold-continuity-20261218','kolihhan/gga-exp19-b-ready840-hold-continuity-20261218'}
+          key='ggaexp19bready840holdcontinuity20261218'
+          statuses=r'\b(QUEUED|PENDING|RUNNING|COMPLETE|COMPLETED|ERROR|FAILED|CANCELLED|CANCELED|ABORTED)\b'
+          def call(*args):
+              p=subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=25,check=False)
+              return p.returncode,p.stdout
+          def status(ref):
+              rc,out=call('kernels','status',ref)
+              m=re.search(statuses,out,re.I) if not rc else None
+              return m.group(1).upper() if m else None
+          catalog={}
+          for ref in sorted(target):
+              try: s=status(ref)
+              except subprocess.TimeoutExpired: s=None
+              print('gga19b_direct='+json.dumps(dict(ref=ref,state=s)),flush=True)
+              if s: catalog[ref]=(None,None)
+          token=None
+          seen=set()
+          count=0
+          exhausted=False
+          for page in range(12):
+              response=api.kernels_list_with_response(mine=True,page_token=token,page_size=50)
+              assert response is not None,'owned_response_missing'
+              rows=response.kernels or []
+              count+=len(rows)
+              for row in rows:
+                  d=json.loads(row.to_json())
+                  ref=str(d.get('ref') or getattr(row,'ref','')).lower().strip()
+                  ref=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',ref).strip('/')
+                  title=str(d.get('title') or getattr(row,'title',''))
+                  if ref not in target and re.sub('[^a-z0-9]','',title.lower())!=key: continue
+                  if not re.fullmatch('kolihhan/[a-z0-9-]+',ref): continue
+                  kid=d.get('kernelId') or d.get('id') or getattr(row,'id',None)
+                  ver=d.get('versionNumber') or d.get('currentVersionNumber')
+                  catalog[ref]=(int(kid) if str(kid).isdigit() else None,int(ver) if str(ver).isdigit() else None)
+              token=response.next_page_token
+              if not token:
+                  exhausted=True
+                  break
+              assert token not in seen,'owned_pagination_token_repeated'
+              seen.add(token)
+          print('unscoped_catalog='+json.dumps(dict(pages=page+1,rows=count,exhausted=exhausted,matches=len(catalog))),flush=True)
+          rc,out=call('competitions','submissions','generalist-gaming-agent','-v','-q')
+          if not rc:
+              for row in csv.DictReader(io.StringIO(out)):
+                  if row.get('ref')=='59900039':
+                      score=row.get('publicScore')
+                      status_flag=str(row.get('status',''))
+                      if re.fullmatch('[A-Za-z_.]{1,40}',status_flag) and (not score or re.fullmatch('[0-9.]{1,16}',score)):
+                          print('original_59900039='+json.dumps(dict(state=status_flag,score=score)),flush=True)
+          if len(catalog)!=1:
+              print('exact_receipt_unresolved_no_retry',flush=True)
+              raise SystemExit(3)
+          ref,(kid,ver)=next(iter(catalog.items()))
+          s=status(ref)
+          print('gga19b_native_reconciliation='+json.dumps(dict(ref=ref,kernel_id=kid,version=ver,status=s)),flush=True)
+          if s not in {'COMPLETE','COMPLETED','ERROR','FAILED','CANCELLED','CANCELED','ABORTED'}: raise SystemExit(0 if s else 4)
+          rc,logs=call('kernels','logs',ref)
+          expected={'asteroid_capitalist','blarglike','cavebots','off_line'}
+          seen=set()
+          for l in logs.splitlines() if not rc else []:
+              try:
+                  i=l.index('{')
+                  row,_=json.JSONDecoder().raw_decode(l[i:])
+                  game=row.get('game')
+                  turns,refused,seconds,flips=(row.get(k) for k in ('turns','refused','wall_seconds','hold_replacements'))
+                  if game in expected-seen and type(turns) is int and 0<turns and type(refused) is int and 0<=refused<=turns and type(seconds) in (int,float) and 0<seconds<=3600 and type(flips) is int and 0<=flips<=turns:
+                      seen.add(game)
+                      print('gga19b_game='+json.dumps(dict(game=game,turns=turns,refused=refused,wall_seconds=seconds,hold_replacements=flips)),flush=True)
+              except (ValueError,AttributeError): pass
+          print('gga19b_verified_game_rows='+str(len(seen)),flush=True)
+          if s in {'ERROR','FAILED'}:
+              for label,needle in {'cache_missing':'practice requires the pinned precompiled cache','model_not_ready':'model did not initialize','oom':'out of memory','module_missing':'ModuleNotFoundError'}.items():
+                  if needle.lower() in logs.lower(): print('gga19b_error_marker='+label,flush=True)
+          PY
