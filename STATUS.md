@@ -1,5 +1,10 @@
 # GGA current status
 
+## 2026-12-18 · 14:30 MYT — GGA-15 real practice smoke
+
+- No synthetic retry: attempt **GGA-15** on the four official sample games using the known Ready840 wheel dataset version and hash-pinned Python 3.12.16 toolchain. GGA-11 failed on missing Playwright; use local Playwright wheels and bundled browser only, no network or models. Compare identical generic hold pulse with two continuation actions (wait vs skip), 30s per arm, order alternated; only continuation action changes within this experiment. Measure accepted actions, consecutive refusals and continuing-action rates; stop at unsupported tool schema, missing runtime or increased refusals. Eight short arms are smoke evidence only, not 4/4 full competition timing nor an official score. CPU limit 12 minutes, GPU 0. Read live in-flight, quota/reset and daily ledger before any launch.
+- Remaining meaningful queue: GGA-13 reverse presentation order only after an exact confirmed two-frame actor seam (41–55 min, 4/4 plus eligible official score); GGA-17 retry backoff only after a real refused-action trace and runnable baseline (5–10 min CPU, stop on lower accepted coverage); GGA-18 tool-schema retry clarification once versus unchanged retry, same observations and single API response budget, require fewer malformatted tools without lower action success (5–10 min conditional CPU then official four-game/score). Public attribution candidate still needs confirmed exact scored version, license and no game-specific policy.
+
 ## 2026-12-18 · 13:31 MYT — GGA-16 complete, not promoted
 
 - [Actions #50232689900 / job 154926266285](https://github.com/kolihhan/gga-kaggle/actions/runs/50232689900/job/154926266285), commit `e0c4772bf752c63a2345195ccfd7d1853d1eab92` accepted exact private offline CPU **kernel 152989764 V1**, RUNNING→COMPLETE. At 13:30 MYT repo and Kaggle in-flight checks passed, free GPU balance **27.23/30h** (paid scaling off, resets Dec 19 08:00 MYT), estimate/actual GPU 0, official MYT-day ledger empty. No official submission.
