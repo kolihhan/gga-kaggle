@@ -1,5 +1,11 @@
 # GGA current status
 
+## 2026-12-18 · 13:31 MYT — GGA-16 complete, not promoted
+
+- [Actions #50232689900 / job 154926266285](https://github.com/kolihhan/gga-kaggle/actions/runs/50232689900/job/154926266285), commit `e0c4772bf752c63a2345195ccfd7d1853d1eab92` accepted exact private offline CPU **kernel 152989764 V1**, RUNNING→COMPLETE. At 13:30 MYT repo and Kaggle in-flight checks passed, free GPU balance **27.23/30h** (paid scaling off, resets Dec 19 08:00 MYT), estimate/actual GPU 0, official MYT-day ledger empty. No official submission.
+- 32,768 paired synthetic decisions: correct **19,621→19,910 (+289)**; stale **12,235→12,316 (+81)**; abstain **912→542 (−370)**; overwrite **320→0**. All differences in delayed-coach regime. Fails preregistered stale-count gate: don't promote on this test. This is a coverage vs stale-action tradeoff, not a leaderboard or four-game gain. Original 0.138 #59900039 unchanged.
+- Pinned Ozertuu V21 and current lopure and Dennis sources downloaded and hashed. Code counters show frame-history and sample-game identifiers in all three; this neither proves a two-frame actor seam nor clears the exact scored version and mounts. No candidate admitted for attributed submission. Next: read retained generic actor cells to see whether two tagged frames actually reach the same call; independently pin exact public scored version and legal dependency provenance. Keep the next queue's real harness work ahead of any more synthetic replay of rejected rules.
+
 ## 2026-12-18 · 13:30 MYT — GGA-16 preregistration and public preflight
 
 - **GGA-16**: prevent an async coach result from replacing a plan whose source observation is newer. Change only plan acceptance (last delivery wins vs latest observation tick wins), keep synthetic stream, policy, executor, and expiry fixed. Four delay/state regimes, 32 seeded episodes each and 256 decisions per episode, control/candidate paired at every tick; primary stale executions, secondary correctness, abstentions and out-of-order overwrites. Stop if stale actions do not fall, any regime loses >2 pp correct coverage, or overall abstentions increase. CPU private/offline (hard cap 4 min), 0 GPU, no data mounts. This is a sequencing mechanism, not a game result; a positive signal only advances to actual four-game validation and eligible official-score comparison.
