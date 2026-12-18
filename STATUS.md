@@ -1,5 +1,11 @@
 # GGA current status
 
+## 2026-12-18 · 13:30 MYT — GGA-16 preregistration and public preflight
+
+- **GGA-16**: prevent an async coach result from replacing a plan whose source observation is newer. Change only plan acceptance (last delivery wins vs latest observation tick wins), keep synthetic stream, policy, executor, and expiry fixed. Four delay/state regimes, 32 seeded episodes each and 256 decisions per episode, control/candidate paired at every tick; primary stale executions, secondary correctness, abstentions and out-of-order overwrites. Stop if stale actions do not fall, any regime loses >2 pp correct coverage, or overall abstentions increase. CPU private/offline (hard cap 4 min), 0 GPU, no data mounts. This is a sequencing mechanism, not a game result; a positive signal only advances to actual four-game validation and eligible official-score comparison.
+- GGA-13 pending immutable confirmation of a two-frame caller; GGA-15 pending a Playwright-present runnable official practice environment, not an unchanged retry of GGA-11. Behind these retain **GGA-17**: change only retry backoff after a refused command relative to immediate retry; paired public harness, gate on fewer refusal streaks with no >2 pp loss in accepted actions/decision, four-game 4/4 and later official benchmark required, 5–10 min CPU smoke estimate once the harness qualifies.
+- Preflight compares live in-flight/official ledger/free quota before any write. It statically checks pinned V21 and attempts separate native pulls/identity and metadata checks for current public candidates; title or source digest alone cannot grant submission clearance. No third-party code executed in credentialed Actions.
+
 ## 2026-12-18 12:33 MYT · GGA-14 finished; retire both short-expiry rules
 
 - [GGA-14 Actions #50225383088](https://github.com/kolihhan/gga-kaggle/actions/runs/50225383088/job/154902544358), commit `0dc7e2a2a3344346e0edc902f96b0026cf041a33`: repo-wide queued/in-progress gate passed; prelaunch at 12:32 MYT found 27.23/30h free GPU remaining, resets Dec 19 08:00 MYT, paid scaling off, no current-MYT-day submissions. Actual private offline CPU kernel **152980365 V1**, READY/COMPLETE verified 12:33, GPU consumed 0, no submission.
