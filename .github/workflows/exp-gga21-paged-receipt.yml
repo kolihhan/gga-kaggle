@@ -1,0 +1,107 @@
+name: GGA-21 owner catalog exact receipt
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/exp-gga21-paged-receipt.yml]
+permissions:
+  actions: read
+jobs:
+  readback:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check whole-repository in-flight Actions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for state in queued in_progress; do
+            active=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id' | grep -vx "$GITHUB_RUN_ID" || true)
+            printf '%s_other_count=%s\n' "$state" "$(printf '%s' "$active" | grep -c . || true)"
+          done
+      - run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Reconcile sole existing V1 without a save
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json, re
+          from datetime import datetime, timezone
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelSessionStatusRequest, ApiListKernelSessionOutputRequest
+          target='kolihhan/gga-exp21-ready840-coach-horizon-20261218'
+          title='ggaexp21ready840coachhorizon20261218'
+          def normalize(x):
+              return re.sub(r'[^a-z0-9]','',str(x or '').lower())
+          print('observed_at='+datetime.now(timezone.utc).isoformat())
+          print('rules_head=6f3828cca9468878baeb8f192abf2141b621bd4d')
+          found={}
+          for scope in ('generalist-gaming-agent',None):
+              seen=set(); count=0; token=None
+              for page in range(1,21):
+                  rs=api.kernels_list_with_response(mine=True,competition=scope,page_size=50,page_token=token)
+                  assert rs is not None,'catalog_response_missing'
+                  for row in rs.kernels or []:
+                      count+=1
+                      d=json.loads(row.to_json())
+                      ref=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',str(d.get('ref') or getattr(row,'ref','')).strip().lower()).strip('/')
+                      if not ref:
+                          slug=str(d.get('slug') or getattr(row,'slug','')).lower()
+                          owner=str(d.get('authorSlug') or d.get('userName') or '').lower()
+                          ref=slug if '/' in slug else owner+'/'+slug
+                      if not re.fullmatch(r'kolihhan/[a-z0-9-]+',ref): continue
+                      if ref!=target and normalize(d.get('title') or getattr(row,'title',''))!=title: continue
+                      kr=d.get('kernelId') or d.get('id') or getattr(row,'id',None)
+                      ver=d.get('currentVersionNumber') or d.get('versionNumber') or getattr(row,'current_version_number',None)
+                      priv=d.get('isPrivate',getattr(row,'is_private',None))
+                      when=str(d.get('lastRunTime') or '')
+                      ts_ok=False
+                      try:
+                          t=datetime.fromisoformat(when.replace('Z','+00:00'))
+                          ts_ok=t.tzinfo is not None and t>=datetime(2026,12,18,14,36,5,tzinfo=timezone.utc)
+                      except ValueError: pass
+                      if ref!=target and not (ts_ok and priv is True and str(ver)=='1'): continue
+                      if str(kr).isdigit() and int(kr)>0 and str(ver)=='1' and priv is not False:
+                          found[(ref,int(kr))]=when
+                  token=rs.next_page_token
+                  if not token: break
+                  assert token not in seen,'catalog_page_token_repeated'
+                  seen.add(token)
+              else: raise SystemExit('catalog_pagination_incomplete')
+              print('catalog_scope='+str(scope or 'owner')+' pages='+str(page)+' rows='+str(count))
+              if found: break
+          assert len(found)==1,'unique_exact_native_v1_unconfirmed'
+          (ref,kid),when=next(iter(found.items()))
+          print('exact_native='+json.dumps(dict(ref=ref,id=kid,version=1,last_run=when)),flush=True)
+          req=ApiGetKernelSessionStatusRequest()
+          req.user_name, req.kernel_slug, req.version_label=ref.split('/')[0],ref.split('/')[1],'v1'
+          with api.build_kaggle_client() as k:
+              svc=k.kernels.kernels_api_client
+              try:
+                  state=svc.get_kernel_session_status(req).status.name
+              except Exception as exc:
+                  print('status_read_failed='+type(exc).__name__+' http='+str(getattr(getattr(exc,'response',None),'status_code',None)))
+                  raise SystemExit(2)
+              print('exact_native_state='+state,flush=True)
+              if state not in {'COMPLETE','ERROR','CANCEL_ACKNOWLEDGED'}: raise SystemExit(0)
+              q=ApiListKernelSessionOutputRequest()
+              q.user_name,q.kernel_slug,q.version_label=req.user_name,req.kernel_slug,req.version_label
+              try:
+                  raw=svc.list_kernel_session_output(q).log
+              except Exception as exc:
+                  print('output_read_failed='+type(exc).__name__+' http='+str(getattr(getattr(exc,'response',None),'status_code',None)))
+                  raise SystemExit(3)
+          try: events=json.loads(raw or '')
+          except ValueError: events=None
+          blob='\n'.join(str(r.get('data','')) for r in events if isinstance(r,dict) and r.get('stream_name') in ('stdout','stderr')) if isinstance(events,list) else raw or ''
+          keys={'asteroid_capitalist','blarglike','cavebots','off_line'}
+          for l in blob.splitlines():
+              if l.strip()=='official_local_gateway_parquet_verified': print('gateway_parquet_verified=true')
+              if 'GGA21' not in l or '{' not in l: continue
+              try: row=json.loads(l[l.index('{'):])
+              except ValueError: continue
+              if not isinstance(row,dict) or row.get('game') not in keys: continue
+              fields=['turns','refused','wall_seconds','init_seconds','gameplay_seconds','cleanup_seconds','coach_history_changes']
+              if not all(type(row.get(f)) in (int,float) and 0<=row[f]<1e8 for f in fields): continue
+              print('sample='+json.dumps({'game':row['game'],**{f:row[f] for f in fields}}),flush=True)
+          PY
