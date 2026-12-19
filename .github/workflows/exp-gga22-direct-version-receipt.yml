@@ -1,0 +1,86 @@
+name: GGA-22 direct original V1 receipt
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/exp-gga22-direct-version-receipt.yml]
+permissions:
+  actions: read
+jobs:
+  readback:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check whole-repository in-flight Actions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(TZ=Asia/Kuala_Lumpur date +%F)" = 2026-12-20
+          runs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?created=2026-12-19T16%3A00%3A00Z..2026-12-20T15%3A59%3A59Z&per_page=100" --jq '.workflow_runs[] | [.id,.path]|@tsv')
+          printf '%s\n' "$runs" | awk -F '\t' -v id="$GITHUB_RUN_ID" '$1 && $1!=id && $2 ~ /(monitor|readback|direct-version-receipt|native-v1-status|fixture)/ { found=1 } END { print "prior_dedicated_monitor_or_fixture=" (found?"true":"false"); exit found }'
+          for state in queued in_progress; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            active=$(printf '%s\n' "$ids" | grep -vx "$GITHUB_RUN_ID" || true)
+            printf '%s_other_count=%s\n' "$state" "$(printf '%s' "$active" | grep -c . || true)"
+          done
+      - run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Read the existing expected slug at exact V1, without catalog or write
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import json, math
+          from datetime import datetime, timezone
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelSessionStatusRequest, ApiListKernelSessionOutputRequest
+          ref='kolihhan/gga-exp22-ready840-frame-priority-20261219'
+          print('observed_at='+datetime.now(timezone.utc).isoformat())
+          print('rules_head=bb20c0310baa299b76c01c1341bd19aeb4941f97')
+          print('direct_version_lookup ref='+ref+' version=v1 expected_launch_id=153123347')
+          req=ApiGetKernelSessionStatusRequest()
+          req.user_name, req.kernel_slug, req.version_label=ref.split('/')[0],ref.split('/')[1],'v1'
+          with api.build_kaggle_client() as k:
+              svc=k.kernels.kernels_api_client
+              try:
+                  state=svc.get_kernel_session_status(req).status.name
+              except Exception as exc:
+                  print('status_read_failed='+type(exc).__name__+' http='+str(getattr(getattr(exc,'response',None),'status_code',None)))
+                  raise SystemExit(2)
+              print('exact_native_state='+state,flush=True)
+              if state not in {'COMPLETE','ERROR','CANCEL_ACKNOWLEDGED','CANCELED','CANCELLED'}: raise SystemExit(0)
+              q=ApiListKernelSessionOutputRequest()
+              q.user_name,q.kernel_slug,q.version_label=req.user_name,req.kernel_slug,req.version_label
+              try:
+                  raw=svc.list_kernel_session_output(q).log
+              except Exception as exc:
+                  print('output_read_failed='+type(exc).__name__+' http='+str(getattr(getattr(exc,'response',None),'status_code',None)))
+                  raise SystemExit(3)
+          if raw is not None and (not isinstance(raw,str) or len(raw)>2_000_000):
+              raise SystemExit('unexpected_output_shape')
+          try: events=json.loads(raw or '')
+          except ValueError: events=None
+          blob='\n'.join(r['data'] for r in events if isinstance(r,dict) and r.get('stream_name') in ('stdout','stderr') and isinstance(r.get('data'),str)) if isinstance(events,list) else raw or ''
+          games={'asteroid_capitalist','blarglike','cavebots','off_line'}
+          markers={'gga22_phase_cp312_enter','verified_pinned_cp312','gga22_phase_practice_entry','official_agent_shim_verified','official_local_gateway_parquet_verified'}
+          known_failures={'not enough wall time for remaining complete games','official Chromium setup failed','model did not initialize within startup budget'}
+          rows={}
+          for line in blob.splitlines():
+              s=line.strip()
+              if s in markers: print('stage='+s)
+              if s.startswith('TimeoutError: ') or s.startswith('RuntimeError: '):
+                  msg=s.split(': ',1)[1]
+                  if msg in known_failures: print('diagnosis='+msg)
+              if not s.startswith('{'): continue
+              try: row=json.loads(s)
+              except ValueError: continue
+              if not isinstance(row,dict) or set(row) != {'game','turns','refused','wall_seconds'} or type(row['game']) is not str or row['game'] not in games: continue
+              t,r,w=(row[k] for k in ('turns','refused','wall_seconds'))
+              if type(t) is not int or type(r) is not int or not 0<=r<=t<10000000 or t<=0 or type(w) not in (int,float) or not math.isfinite(w) or not 0<w<100000: continue
+              rows.setdefault(row['game'],[]).append(row)
+          for name in sorted(rows):
+              if len(rows[name])==1: print('sample='+json.dumps(rows[name][0],allow_nan=False))
+              else: print('ambiguous_sample='+name)
+          print('validated_sample_count='+str(sum(len(v)==1 for v in rows.values())))
+          print('total_elapsed=UNKNOWN; official_score_for_v1=UNKNOWN')
+          PY
