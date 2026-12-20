@@ -3,6 +3,8 @@
 
 ## Current · GGA-23 · 2026-12-20 MYT
 
+- Before save: Actions #50574765550; remaining free 1800.000 min, reset 2026-12-26T00:00:00+00:00, divisor 6, day allowance 300.000 min, 60 min cap; paid scaling off, no GPU reservation, competition kernels terminal; checked 2026-12-20T03:17:26.952598+00:00.
+
 One-shot [launch + same-job readback](.github/workflows/exp-gga23-prefetch.yml). 19B, 21, 22 closed. Inspect the new job first. No duplicate saves.
 
 Hypothesis: weight reads currently begin after environment preparation. Starting the same eight-reader prefetch before preparation may hide cold I/O, or contention may slow boot. Compared with stock Ready840 change only this order. Freeze model, image, wheels, hardware, cache policy, actor, coach and gateway. Capture relative launch, child exit, relaunch, health, warm-up, readiness, turns, refusals, wall times and Parquet marker. CPU build and reversal first. One private offline run after verified free budget, expected 41–55 min, cap 3600 s, per game 600 s. Stop on drift, unknown receipt or failed gate. Require readiness by 840 s, COMPLETE, 4/4 callbacks, zero nonterminal refusals and gateway artifact before further consideration. A single pass establishes feasibility only, no paired speedup or score claim. No submission.
