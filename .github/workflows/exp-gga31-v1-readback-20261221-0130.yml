@@ -1,0 +1,160 @@
+name: GGA-31 existing V1 01:30 original native V1 readback
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/exp-gga31-v1-readback-20261221-0130.yml]
+permissions:
+  actions: read
+concurrency:
+  group: gga-research-single
+  cancel-in-progress: false
+jobs:
+  readback:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Verify idle repository; original V1 only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+          done
+      - run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Collect numeric startup and practice evidence without submitting or saving
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          python -u - <<'PY'
+          import json, math, re
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelSessionStatusRequest
+          # Follow this accepted V1 only. Never issue another write.
+          from kagglesdk.kernels.types.kernels_api_service import ApiListKernelSessionOutputRequest
+          def read_exact(ref, output=False):
+              req = ApiListKernelSessionOutputRequest() if output else ApiGetKernelSessionStatusRequest()
+              req.user_name, req.kernel_slug, req.version_label = *ref.split('/'), 'v1'
+              with api.build_kaggle_client() as client:
+                  svc = client.kernels.kernels_api_client
+                  if not output:
+                      return svc.get_kernel_session_status(req).status.name
+                  raw = svc.list_kernel_session_output(req).log or ''
+              try:
+                  events = json.loads(raw)
+              except ValueError:
+                  events = None
+              if isinstance(events, list):
+                  raw = ''.join(str(x.get('data','')) for x in events if isinstance(x,dict) and x.get('stream_name')=='stdout')
+              return raw.splitlines()
+
+
+          import csv, subprocess
+          from datetime import timedelta
+          COMPETITION="generalist-gaming-agent"
+          def readkl(*args):
+              p=subprocess.run(["kaggle",*args],capture_output=True,text=True,timeout=30)
+              if p.returncode: raise RuntimeError("read_only_cli_failed")
+              return p.stdout
+          try:
+              import io, math
+              from datetime import datetime,timezone
+              now=datetime.now(timezone.utc)
+              def parse(d):
+                  t=datetime.fromisoformat(d.replace("Z","+00:00"))
+                  return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+              ledger=list(csv.DictReader(io.StringIO(readkl("competitions","submissions",COMPETITION,"-v","-q"))))
+              mytz=timezone(timedelta(hours=8))
+              assert ledger and all(x.get("date") and x.get("ref") for x in ledger)
+              print("official_day_myt_ids="+json.dumps([x["ref"] for x in ledger if parse(x["date"]).astimezone(mytz).date()==now.astimezone(mytz).date()]),flush=True)
+              prior=[x for x in ledger if x["ref"]=="59900039"]
+              assert len(prior)==1
+              print("official_original_59900039_status="+str(prior[0].get("status"))+" public="+str(prior[0].get("publicScore")),flush=True)
+              quotas=json.loads(readkl("quota","--format","json"))
+              g=[x for x in quotas if x.get("resource")=="GPU"]
+              assert len(g)==1 and g[0].get("refreshAt"),"gpu_reset_unknown"
+              reset=parse(g[0]["refreshAt"])
+              assert reset>now
+              q=api.quota_view().gpu_quota
+              assert q is not None
+              print('paid_scaling='+str(q.is_pay_to_scale_enabled),flush=True)
+              assert q.total_time_allowed is not None and q.time_used is not None
+              print('gpu_reserved_min='+str(round(q.time_reserved.total_seconds()/60,3) if q.time_reserved is not None else 'UNKNOWN'),flush=True)
+              balance=q.total_time_allowed-q.time_used
+              days=max(1,math.ceil((reset-now).total_seconds()/86400))
+              allowance=(balance.total_seconds()/60)/days
+              print("gga_gpu_budget="+json.dumps(dict(checked=now.isoformat(),refresh=reset.isoformat(),remaining_min=round(balance.total_seconds()/60,3),date_divisor=days,day_limit_min=round(allowance,3),paid_scaling=q.is_pay_to_scale_enabled,cap_min=60)),flush=True)
+          except Exception as exc:
+              print('quota_or_ledger_unverified='+type(exc).__name__,flush=True)
+          ref = 'kolihhan/gga-exp31-stock-listener-20261220'
+          print("read GGA-31 #153587632 V1",flush=True)
+          try:
+              native = read_exact(ref)
+          except Exception as exc:
+              code = getattr(exc, 'code', None) or getattr(getattr(exc, 'response', None), 'status_code', None)
+              print('status_read_failed http='+str(code if type(code) is int else 'UNKNOWN'), flush=True)
+              raise SystemExit(2) from None
+          print('native_v1='+native,flush=True)
+          if native not in {"COMPLETE","ERROR","CANCELED","CANCELLED","CANCEL_ACKNOWLEDGED"}:
+              print("WAIT" if native in {"RUNNING","QUEUED","PENDING","INITIALIZING"} else "UNKNOWN")
+              raise SystemExit(0)
+          print("terminal="+native,flush=True)
+          try:
+              lines=read_exact(ref,True)
+          except Exception as exc:
+              code = getattr(exc, 'code', None) or getattr(getattr(exc, 'response', None), 'status_code', None)
+              print('output_read_failed http='+str(code if type(code) is int else 'UNKNOWN'), flush=True)
+              raise SystemExit(2) from None
+          events={}
+          summary=None
+          games={}
+          listener_samples=[]
+          gateway=False
+          duration=None
+          def seconds(x):
+              assert type(x) in (int,float) and math.isfinite(x) and 0<=x<=7200
+              return round(x,3)
+          for raw in lines:
+              line=raw.strip()
+              phase=re.fullmatch(r"boot23=(prefetch|prepare|prepared|spawn|healthy|warm) (\d+(?:\.\d+)?)",line)
+              if phase:
+                  events.setdefault(phase[1],seconds(float(phase[2])))
+              elif line.startswith("listener31="):
+                  v=json.loads(line.split("=",1)[1])
+                  assert set(v)=={"elapsed","port_listening","child_owns_listener","observation_ms"}
+                  assert all(v[k] is None or type(v[k]) is bool for k in ("port_listening","child_owns_listener"))
+                  listener_samples.append(dict(elapsed=seconds(v["elapsed"]),port_listening=v["port_listening"],child_owns_listener=v["child_owns_listener"],observation_ms=seconds(v["observation_ms"])))
+              elif line.startswith("boot23_summary="):
+                  v=json.loads(line.split("=",1)[1])
+                  assert summary is None and type(v['relaunches'])==int and type(v['ready'])==type(v['present'])==bool
+                  assert v['exit_code'] is None or type(v['exit_code'])==int
+                  summary={k:v[k] for k in ['ready','present','relaunches','exit_code']}
+                  summary.update(elapsed=seconds(v['elapsed']),session=seconds(v['session']))
+              elif line.startswith('{"game":'):
+                  v=json.loads(line)
+                  name=v["game"]
+                  assert name in ('asteroid_capitalist','blarglike','cavebots','off_line') and name not in games
+                  assert type(v["turns"])==type(v["refused"])==int and 0<=v["refused"]<=v["turns"]
+                  games[name]=[v["turns"],v["refused"]]+[seconds(v[k]) for k in ("init_s","play_s","cleanup_s","wall_seconds")]
+              elif line=="official_local_gateway_parquet_verified":
+                  gateway=True
+              elif line.startswith("session23= "):
+                  duration=seconds(float(line.split()[1]))
+          ok=(native=="COMPLETE" and summary and summary["ready"] and summary["elapsed"]<=840 and
+              events.keys()>={"prefetch","prepare","prepared","spawn","healthy","warm"} and
+              len(games)==4 and all(v[0]>0 and v[1]==0 and v[-1]<=600 for v in games.values()) and gateway and
+              duration is not None and duration<=3600)
+          print("gga31_listener_samples="+json.dumps(listener_samples,allow_nan=False),flush=True)
+          listener_summary=dict(samples=len(listener_samples), known=sum(v["child_owns_listener"] is not None for v in listener_samples),
+              owned_true=sum(v["child_owns_listener"] is True for v in listener_samples),
+              first_owned_s=next((v["elapsed"] for v in listener_samples if v["child_owns_listener"] is True),None),
+              max_observer_ms=max((v["observation_ms"] for v in listener_samples),default=None))
+          result=dict(boot=summary,first_seconds=events,listener=listener_summary,games=games,gateway_marker=gateway,session_s=duration)
+          verdict="REVIEW timing only" if ok else "STOP or incomplete"
+          safe=json.dumps(result,allow_nan=False)
+          print("gga31_aggregate="+safe,flush=True)
+          print("decision="+verdict,flush=True)
+          PY
