@@ -1,0 +1,107 @@
+name: GGA-36 GameScaling reasoning budget paired CPU test
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/exp-gga36-gamescaling-reasoning.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    if: github.run_number == 1 && github.run_attempt == 1
+    timeout-minutes: 20
+    steps:
+      - name: Guard parallel runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+      - name: Install CPU dependencies (no Kaggle credentials or data)
+        run: |
+          set -eu
+          python -m pip install --quiet --disable-pip-version-check torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --quiet --disable-pip-version-check transformers==5.20.2 huggingface_hub pillow accelerate
+      - name: Fetch public author example and pin licensed model revision
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/gga36"
+          cd "$RUNNER_TEMP/gga36"
+          base=https://raw.githubusercontent.com/THUSI-Lab/GameScaling/32d1355cea6c0f44c5e7b6e993846d16e09ea896
+          curl --fail --location --max-time 60 "$base/examples/doom_battle1.jpg" -o frame.jpg
+          curl --fail --location --max-time 60 "$base/prompts/example_doom_battle1.txt" -o prompt.txt
+          sha256sum frame.jpg prompt.txt
+          python - <<'PY'
+          from huggingface_hub import HfApi,snapshot_download
+          from pathlib import Path
+          model="THUSI-Lab/GameScaling-0.8B-S3"
+          info=HfApi().model_info(model)
+          assert info.sha and info.card_data.license=="apache-2.0" and not info.gated
+          print(f"GGA36 model={model} revision={info.sha} license=apache-2.0",flush=True)
+          directory=snapshot_download(model,revision=info.sha,allow_patterns=["*.json","*.safetensors","*.jinja","*.txt","*.model","LICENSE*"],max_workers=4)
+          Path("model_path.txt").write_text(directory)
+          PY
+      - name: Paired actual model generation; report aggregate only
+        env:
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+          OMP_NUM_THREADS: '4'
+          MKL_NUM_THREADS: '4'
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/gga36"
+          cat > probe.py <<'PY'
+          import json,re,time,math,statistics
+          from pathlib import Path
+          import torch
+          from PIL import Image
+          from transformers import AutoProcessor,AutoModelForImageTextToText
+          torch.set_num_threads(4)
+          torch.manual_seed(20261221)
+          p=Path("model_path.txt").read_text()
+          t=time.monotonic()
+          proc=AutoProcessor.from_pretrained(p,trust_remote_code=False,local_files_only=True)
+          model=AutoModelForImageTextToText.from_pretrained(p,trust_remote_code=False,local_files_only=True,dtype=torch.float32).eval()
+          print("GGA36 load_s="+str(round(time.monotonic()-t,3)),flush=True)
+          system=Path("prompt.txt").read_text().rstrip()
+          image=Image.open("frame.jpg").convert("RGB")
+          vocab=set("ABCDEFGHIJKLMNOPQRSTUVWXYZ") | set("zero one two three four five six seven eight nine One Two Three Four Five Six Seven Eight Nine Ten Eleven Twelve LB RB MB Up Down Left Right Shift Ctrl Alt Tab Caps Esc Space Enter Back Delete Insert Home End Pause Equal Minus Period Slash Quote".split())
+          def valid(text):
+              if "<think>" in text and "</think>" not in text: return False
+              tail=text.rsplit("</think>",1)[-1]
+              m=re.search(r"<\|action_start\|>(.*?)<\|action_end\|>",tail,re.S)
+              if m is None: return False
+              parts=[x.strip() for x in m.group(1).split(";")]
+              if len(parts)!=7: return False
+              try: vals=[float(v) for v in parts[0].split()]
+              except ValueError: return False
+              return len(vals)==3 and all(math.isfinite(v) for v in vals) and all(abs(x)<=1000 for x in vals[:2]) and abs(vals[2])<=5 and all(len(g.split())<=4 and all(k in vocab for k in g.split()) for g in parts[1:])
+          rows=[]
+          for name,prefix in [("control","<think>"),("no_reasoning","<think>\n\n</think>")]:
+              msgs=[{"role":"system","content":system},{"role":"user","content":[{"type":"text","text":"current game screen"},{"type":"image","image":image}]},{"role":"assistant","content":prefix}]
+              rendered=proc.apply_chat_template(msgs,tokenize=False,continue_final_message=True,add_generation_prompt=False)
+              if not rendered.rstrip().endswith(prefix): raise RuntimeError("template_prefill_mismatch")
+              data=proc(text=[rendered],images=[image],return_tensors="pt",add_special_tokens=False)
+              if "pixel_values" not in data: raise RuntimeError("missing_pixels")
+              t=time.monotonic()
+              with torch.inference_mode():
+                  seq=model.generate(**data,do_sample=False,max_new_tokens=128,max_time=90,stop_strings=["<|action_end|>"],tokenizer=proc.tokenizer)
+              elapsed=time.monotonic()-t
+              gen=seq[0,data["input_ids"].shape[-1]:]
+              out=prefix+proc.tokenizer.decode(gen,skip_special_tokens=False)
+              row=dict(arm=name,valid_chunk=valid(out),tokens=int(gen.numel()),elapsed_s=round(elapsed,3),time_cap=elapsed>=90,token_cap=int(gen.numel())>=128)
+              rows.append(row)
+              print("GGA36 "+json.dumps(row),flush=True)
+          supported=all(r["valid_chunk"] and not r["time_cap"] and not r["token_cap"] for r in rows) and rows[1]["elapsed_s"]<=.8*rows[0]["elapsed_s"]
+          print("GGA36 decision="+("scoped_efficiency_signal" if supported else "stop_or_inconclusive"),flush=True)
+          print("GGA36 one public author frame, not game score, no GPU, no native run or submission",flush=True)
+          PY
+          timeout 600s python -u probe.py
+      - name: Cleanup
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/gga36"
