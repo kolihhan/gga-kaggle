@@ -8,7 +8,7 @@ permissions:
   actions: read
 jobs:
   probe:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - name: Guard parallel runs
@@ -24,7 +24,7 @@ jobs:
       - name: Install trusted pinned client and public harness dependencies
         run: |
           python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5 playwright==1.60.0 pillow
-          python -m playwright install --with-deps chromium > "$RUNNER_TEMP/gga34-chromium.log" 2>&1 || { echo chromium_install_failed; exit 1; }
+          python -m playwright install --with-deps chromium > "$RUNNER_TEMP/gga34-chromium.log" 2>&1 || { echo chromium_install_failed; tail -n 18 "$RUNNER_TEMP/gga34-chromium.log"; exit 1; }
       - name: Read-only official ledger and free allowance, download public practice archive
         env:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
