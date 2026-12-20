@@ -1,7 +1,14 @@
 # GGA current status
 > Read [CONTEXT.md](CONTEXT.md) first. Below the current entry is historical evidence only.
 
-## Current · GGA-23 · 2026-12-20 MYT
+## Current · Dot V3 · GGA-23 terminal · 2026-12-20 14:12 MYT
+
+- Manual V3 task wake 14:12:25 MYT; rule HEAD `5761ece1cea4e946419718c57f7163c43f230882`; [read-only job #50589858333](https://github.com/kolihhan/gga-kaggle/actions/runs/50589858333/job/156101200753), workflow commit `3799037592ee9eef086f0bd82298e94a64ff43ce`. **Native #153472843 V1 ERROR**, not QUEUED. Prefetch 5.820 s, prepare 5.821 s, prepared 59.609 s, spawn 59.610 s. No healthy or warm marker. Startup elapsed 840.271 s, session marker in boot summary 842.548 s, process present, zero relaunches and no exit code. 0/4 game receipts, no gateway marker. Actual GPU minutes and current quota not established. No new kernel or formal submission. Official .138 (#59900039) last known, not refreshed.
+- **Decision:** reject 23’s early-prefetch recipe as a usable launch configuration, not proof that prefetch caused the failure or that it worsened score. Earliest failed transition is spawned → healthy (roughly 781 s after spawn to the readiness timeout); distinguish child weight load, listener bind, and HTTP health before touching warm-up or actor. Keep stock actor as control. Do not repeat the 23 readback or Save. Do not promote GGA-24 to native play until a verified four-game runtime satisfies original gates; independent paired Scene Notes validation can continue offline. No per-game rules.
+- **Queue, not READY by assertion:** startup phase isolation (next: qualify stock server stage markers with same model/image and time caps), GGA-24 Scene Notes (needs real actor input and verified runtime), action-latency decomposition (needs a valid four-game trace; separate inference vs controller wall time). No new score or policy experiment in this manual round; one previously launched experiment now has a confirmed technical outcome.
+
+### Historical · GGA-23 original request (superseded by terminal V1 evidence)
+
 
 - **RECONCILE · 12:23:39 MYT**. [Job log](https://github.com/kolihhan/gga-kaggle/actions/runs/50574765550/job/156054547632) accepted the unique #153472843 V1 at 11:17:31 MYT. Only observed native state QUEUED. No RUNNING or terminal observation before the 3,960 s read deadline. GitHub job exited 1 with read_deadline_no_resave. This is a reader timeout, not evidence of a startup failure, zero games, model quality or actual GPU consumption. The 3,600 s native session cap does not bound queue time. No submission. No resave, cancel or overlapping launch.
 - **V3 next read:** Use the original #153472843 V1 receipt and the trusted [read-only template](scripts/exp-gga23-readback.yml.in). The MYT-day hold no longer applies; one necessary verification per round, respecting API rate limits and repository concurrency. Prefer existing terminal evidence. If still unresolved, activate the read-only workflow once; no Save, no submission, no cancellation, no overlapping native launch. WAIT/UNKNOWN = preserve original; continue independent Scene Notes engineering, not native GGA-24 until its gate can be checked.
