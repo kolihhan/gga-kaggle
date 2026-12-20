@@ -1,0 +1,178 @@
+# GGA-29: public short CPU practice only; official timer, actor, and settings untouched.
+# One variable: neutral loop sleep 100ms vs 50ms; balanced arm order.
+# PASS only if all 8 rows complete (same turns per pair) and >=3/4 save >=5s in play.
+# Abort if non-play drift >5s in any pair; failures remain inconclusive, not score evidence.
+name: GGA-29 neutral-loop pacing counterfactual (CPU)
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/exp-gga29-neutral-pacing.yml]
+permissions:
+  actions: read
+concurrency:
+  group: gga-research-single
+  cancel-in-progress: false
+jobs:
+  measure:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    steps:
+      - name: Exclude competing repository work
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            test -z "$(printf '%s\n' "$ids" | grep -v -x "$GITHUB_RUN_ID" | sed '/^$/d')"
+          done
+      - name: Verify benchmark code and timing boundaries before using the harness
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/gga29/data" "$RUNNER_TEMP/gga29/config"
+          cat > "$RUNNER_TEMP/gga29/timing.py" <<'PY'
+          import json, sys, time
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          
+          GAMES = ("asteroid_capitalist", "blarglike", "cavebots", "off_line")
+          
+          class DiagnosticCap(RuntimeError):
+              pass
+
+          def measure(factory, name, seconds, clock=time.monotonic, pause=time.sleep, delay=0.10):
+              stage = "construct"
+              t0 = clock()
+              with TemporaryDirectory() as videos:
+                  try:
+                      game = factory(name, video_dir=videos)
+                      t1 = clock()
+                      try:
+                          stage = "initialize"
+                          game.initialize({"minutes": seconds / 60})
+                          t2 = clock()
+                          stage = "play"
+                          turns = 0
+                          game.tools()
+                          while not game.is_terminal():
+                              if clock() - t0 > 150 or turns >= 1500:
+                                  raise DiagnosticCap("local watchdog")
+                              game.get_observation()
+                              response = game.handle_tool("skip", {})
+                              if response.get("ok") is not True and not game.is_terminal():
+                                  raise RuntimeError("neutral action refused")
+                              turns += 1
+                              pause(delay)
+                          t3 = clock()
+                      finally:
+                          game.stop()
+                      t4 = clock()
+                      stage = "validate"
+                      assert turns and t0 <= t1 <= t2 <= t3 <= t4
+                  except Exception as error:
+                      print("GGA29_ERROR " + json.dumps(dict(game=name, timer_s=seconds,
+                            phase=stage, error_type=type(error).__name__)), flush=True)
+                      raise
+              return dict(game=name, timer_s=seconds, turns=turns, delay_s=delay, construct_s=t1-t0,
+                          init_s=t2-t1, play_s=t3-t2, cleanup_s=t4-t3, wall_s=t4-t0)
+          
+          def check(measure_impl):
+              times = iter((0, 2, 5, 5, 15, 21))
+              closed = []
+              class Fake:
+                  n = 0
+                  def __init__(self, name, *, video_dir): pass
+                  def initialize(self, args): assert args == {"minutes": 0.25}
+                  def tools(self): return ()
+                  def is_terminal(self): return self.n == 1
+                  def get_observation(self): pass
+                  def handle_tool(self, tool, params):
+                      assert tool == "skip" and not params
+                      self.n += 1
+                      return {"ok": True}
+                  def stop(self): closed.append(True)
+              row = measure_impl(Fake, "fixture", 15, lambda: next(times), lambda _: None)
+              actual = tuple(row[k] for k in ("construct_s", "init_s", "play_s", "cleanup_s", "wall_s", "turns"))
+              assert actual == (2, 3, 10, 6, 21, 1) and closed == [True], actual
+          
+          def compare(pairs):
+              checks = []
+              for name, rows in pairs.items():
+                  base, faster = rows[0.10], rows[0.05]
+                  nonplay = lambda r: sum(r[k] for k in ("construct_s", "init_s", "cleanup_s"))
+                  same = base["turns"] == faster["turns"]
+                  gain = base["play_s"] - faster["play_s"]
+                  drift = abs(nonplay(base)-nonplay(faster))
+                  checks.append(dict(game=name, same_turns=same, gain_s=round(gain,3), drift_s=round(drift,3)))
+              eligible = len(checks) == 4 and all(c["same_turns"] and c["drift_s"] <= 5 for c in checks)
+              return dict(pairs=checks, eligible=eligible, supported=eligible and sum(c["gain_s"] >= 5 for c in checks) >= 3)
+
+          if sys.argv[1] == "selftest":
+              try:
+                  check(lambda *args: dict(construct_s=0, init_s=0, play_s=21, cleanup_s=0, wall_s=21, turns=1))
+              except AssertionError:
+                  print("GGA29_TEST uninstrumented_control_rejected=true")
+              else:
+                  raise AssertionError("test must reject undifferentiated wall time")
+              check(measure)
+              print("GGA29_TEST exact_phase_boundaries=true")
+              a=dict(turns=149, construct_s=0, init_s=22, cleanup_s=1, play_s=70)
+              b=dict(a, play_s=62)
+              pair={name:{0.10:a,0.05:b} for name in GAMES}
+              assert compare(pair)["supported"]
+              pair[GAMES[0]][0.05]=dict(b, turns=148)
+              assert not compare(pair)["eligible"]
+              pair[GAMES[0]][0.05]=dict(b, init_s=28)
+              assert not compare(pair)["eligible"]
+              print("GGA29_TEST paired_gate_pass_and_two_negative_controls=true")
+          else:
+              from gga.game import Game
+              pairs = {}
+              for i, name in enumerate(GAMES):
+                  pairs[name] = {}
+                  order = (0.10, 0.05) if i % 2 == 0 else (0.05, 0.10)
+                  for delay in order:
+                      row = measure(Game, name, 30, delay=delay)
+                      assert abs(sum(row[k] for k in ("construct_s", "init_s", "play_s", "cleanup_s")) - row["wall_s"]) < 0.001
+                      pairs[name][delay] = row
+                      print("GGA29 " + json.dumps({k: round(v,3) if isinstance(v,float) else v for k,v in row.items()}),flush=True)
+              print("GGA29_RESULT " + json.dumps(compare(pairs)), flush=True)
+          PY
+          python "$RUNNER_TEMP/gga29/timing.py" selftest
+      - name: Install the established local CPU practice dependencies
+        run: |
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5 playwright==1.60.0 pillow
+          python -m playwright install --with-deps chromium > "$RUNNER_TEMP/gga29/chromium.log" 2>&1 || { echo chromium_install_failed; exit 1; }
+      - name: Read official practice package into temporary runner storage
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$RUNNER_TEMP/gga29"
+          export KAGGLE_CONFIG_DIR="$root/config"
+          timeout 90s kaggle competitions download -c generalist-gaming-agent -p "$root" > "$root/read.log" 2>&1 || { echo official_package_read_failed; exit 1; }
+          python -m zipfile -e "$root/generalist-gaming-agent.zip" "$root/data" > "$root/unpack.log" 2>&1 || { echo official_package_unpack_failed; exit 1; }
+      - name: Measure paired lifecycles without Kaggle credentials or GPU
+        env:
+          GGA_HEADLESS: '1'
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga29"
+          mapfile -t sources < <(find "$root/data" -type f -path '*/gga/game.py')
+          test "${#sources[@]}" = 1 || { echo official_practice_harness_unavailable_or_ambiguous; exit 1; }
+          hash=$(sha256sum "${sources[0]}" | cut -d' ' -f1)
+          test "$hash" = aa9cc269215df001d8c889c0b0d3f5249b01f6578c24002021697320734b1527 || { echo public_game_module_hash_mismatch; exit 1; }
+          cd "$(dirname "$(dirname "${sources[0]}")")"
+          export PYTHONPATH="$PWD"
+          rc=0
+          timeout 1230s python -u "$root/timing.py" run > "$root/probe.log" 2>&1 || rc=$?
+          grep -E '^GGA29(_ERROR|_RESULT)? \{' "$root/probe.log" || true
+          echo "practice_exit=$rc"
+          test "$rc" -eq 0
+          test "$(grep -c '^GGA29 {' "$root/probe.log")" -eq 8
+      - name: Remove all temporary files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/gga29"
