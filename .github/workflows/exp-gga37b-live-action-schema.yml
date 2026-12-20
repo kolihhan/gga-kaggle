@@ -1,0 +1,118 @@
+name: GGA-37B public action interface live schema
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/exp-gga37b-live-action-schema.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    if: github.run_number == 1 && github.run_attempt == 1
+    timeout-minutes: 12
+    steps:
+      - name: Guard parallel runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+      - name: Install trusted pinned client and public harness dependencies
+        run: |
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5 playwright==1.60.0 pillow
+          python -m playwright install --with-deps chromium > "$RUNNER_TEMP/gga37b-chromium.log" 2>&1 || { echo chromium_install_failed; tail -n 18 "$RUNNER_TEMP/gga37b-chromium.log"; exit 1; }
+      - name: Read-only official ledger and free allowance, download public practice archive
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          mkdir -p "$RUNNER_TEMP/gga37b"
+          python - <<'PY'
+          from kaggle import api
+          from datetime import datetime, timezone, timedelta
+          import subprocess,json,csv,io
+          def cli(*args):
+              p=subprocess.run(["kaggle",*args],capture_output=True,text=True,timeout=60)
+              if p.returncode: raise RuntimeError("read_only_cli_failed")
+              return p.stdout
+          def parse(s):
+              d=datetime.fromisoformat(s.replace("Z","+00:00"))
+              return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+          try:
+              now=datetime.now(timezone.utc);myt=timezone(timedelta(hours=8))
+              ledger=list(csv.DictReader(io.StringIO(cli("competitions","submissions","generalist-gaming-agent","-v","-q"))))
+              prior=[r for r in ledger if r.get("ref")=="59900039"]
+              assert len(prior)==1
+              print("official_original="+json.dumps({k:prior[0].get(k) for k in ("ref","status","publicScore")}))
+              print("official_today_ids="+json.dumps([r["ref"] for r in ledger if parse(r["date"]).astimezone(myt).date()==now.astimezone(myt).date()]))
+              rows=json.loads(cli("quota","--format","json")); g=[r for r in rows if r.get("resource")=="GPU"]
+              assert len(g)==1 and g[0].get("refreshAt")
+              q=api.quota_view().gpu_quota
+              remain=(q.total_time_allowed-q.time_used).total_seconds()/60
+              reserve=q.time_reserved.total_seconds()/60 if hasattr(q,"time_reserved") else None
+              reset=parse(g[0]["refreshAt"]); days=max(1,(reset.astimezone(myt).date()-now.astimezone(myt).date()).days)
+              print("quota="+json.dumps(dict(free_remaining_min=round(remain,3),reserved_min=reserve,paid_scaling=q.is_pay_to_scale_enabled,reset=reset.isoformat(),day_limit_min=round(remain/days,3))))
+          except Exception as e:
+              print("ledger_or_quota_unknown="+type(e).__name__)
+          PY
+          timeout 90s kaggle competitions download -c generalist-gaming-agent -p "$RUNNER_TEMP/gga37b" > "$RUNNER_TEMP/gga37b/read.log" 2>&1 || { echo public_bundle_read_failed; exit 1; }
+          python -m zipfile -e "$RUNNER_TEMP/gga37b/generalist-gaming-agent.zip" "$RUNNER_TEMP/gga37b/data" > "$RUNNER_TEMP/gga37b/unpack.log" 2>&1 || { echo unpack_failed; exit 1; }
+      - name: Read dynamic public tool schema without executing actions
+        run: |
+          set -eu
+          root="$RUNNER_TEMP/gga37b"
+          mapfile -t sources < <(find "$root/data" -type f -path '*/gga/game.py')
+          test "${#sources[@]}" = 1
+          test "$(sha256sum "${sources[0]}" | cut -d' ' -f1)" = aa9cc269215df001d8c889c0b0d3f5249b01f6578c24002021697320734b1527
+          cat > "$root/probe.py" <<'PY'
+          import contextlib,inspect,json,time,traceback
+          from tempfile import TemporaryDirectory
+          from gga.game import Game
+          FIELDS={"name","type","function","parameters","properties","required","minimum","maximum","exclusiveMinimum","exclusiveMaximum","minItems","maxItems","enum","items","additionalProperties","oneOf","anyOf","allOf","default","description","title","format","nullable","const","prefixItems","$ref","$defs"}
+          def schema(x, depth=0, properties=False):
+              if depth>10: return "<depth-limit>"
+              if x is None or isinstance(x,(bool,int,float)): return x
+              if isinstance(x,str): return x[:500]
+              if hasattr(x,"model_dump"): x=x.model_dump()
+              if isinstance(x,(list,tuple)): return [schema(i,depth+1) for i in x[:80]]
+              if isinstance(x,dict):
+                  # Only public JSON schema keys; property names themselves are the schema.
+                  return {str(k)[:100]:schema(v,depth+1,k in ("properties","$defs")) for k,v in x.items() if properties or k in FIELDS}
+              return "<"+type(x).__name__+">"
+          with TemporaryDirectory() as videos,open("/dev/null","w") as sink:
+              t=time.monotonic(); game=Game("asteroid_capitalist",video_dir=videos); out=None; err=None
+              try:
+                  with contextlib.redirect_stdout(sink),contextlib.redirect_stderr(sink):
+                      game.initialize({"minutes":15/60})
+                      out=game.tools()
+                  # Common formats: array, mapping name->definition, Pydantic or dataclass.
+                  if isinstance(out,dict) and not any(k in FIELDS for k in out):
+                      clean={str(k)[:80]:schema(v) for k,v in out.items()}
+                  else: clean=schema(out)
+                  print("GGA37B_SCHEMA "+json.dumps({"type":type(out).__name__,"schema":clean},ensure_ascii=False,allow_nan=False),flush=True)
+              except Exception as e:
+                  frames=traceback.extract_tb(e.__traceback__)
+                  err=type(e).__name__
+                  print("GGA37B_ERROR "+json.dumps({"error":err,"last_line":frames[-1].lineno if frames else None}),flush=True)
+              finally:
+                  with contextlib.redirect_stdout(sink),contextlib.redirect_stderr(sink): game.stop()
+              print("GGA37B_LIFECYCLE "+json.dumps({"wall_s":round(time.monotonic()-t,3),"actions_sent":0,"error":err}),flush=True)
+              if err: raise SystemExit(2)
+          
+          PY
+          cd "$(dirname "$(dirname "${sources[0]}")")"
+          export PYTHONPATH="$PWD" GGA_HEADLESS=1
+          rc=0
+          timeout 120s python -u "$root/probe.py" > "$root/probe.log" 2>&1 || rc=$?
+          grep -E '^GGA37B_(SCHEMA|LIFECYCLE|ERROR) ' "$root/probe.log" || true
+          echo "probe_exit=$rc"
+          test "$rc" -eq 0
+      - name: Clean private scratch
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/gga37b"
