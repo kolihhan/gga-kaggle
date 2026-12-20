@@ -1,0 +1,99 @@
+name: GGA-32D public decision-model contract and provenance
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/exp-gga32d-drex-contract.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Repo-wide in-flight guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+          echo "head=$GITHUB_SHA"
+      - name: Install pinned trusted client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Fetch same public candidate (no execution)
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          mkdir -p "$RUNNER_TEMP/gga32d"
+          python - <<'PY'
+          import os, pathlib, subprocess
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])/"gga32d"
+          ref="martynaplomecka/gga-starter-drex-max-decision-model"
+          p=subprocess.run(["kaggle","kernels","pull",ref,"-p",str(root),"-m"],capture_output=True,timeout=90)
+          if p.returncode: raise RuntimeError("public pull failed")
+          PY
+      - name: Contract and packaging static check, no credentials
+        run: |
+          set -eu
+          python - <<'PY'
+          import ast, hashlib, json, os, pathlib, re, urllib.request
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])/"gga32d"
+          ref="martynaplomecka/gga-starter-drex-max-decision-model"
+          meta=json.loads((root/"kernel-metadata.json").read_text())
+          assert meta.get("id")==ref and meta.get("is_private") in (False,"false")
+          files=list(root.glob("*.ipynb"))
+          assert len(files)==1
+          raw=files[0].read_bytes()
+          sha=hashlib.sha256(raw).hexdigest()
+          print("notebook_sha256="+sha)
+          assert sha=="169dd21417ddae559b7b5bb2f49eed5f695a9a0205f260459bd587a06b827b79","public source changed; stop"
+          nb=json.loads(raw)
+          kg=nb.get("metadata",{}).get("kaggle",{})
+          safe_id=lambda v: v if isinstance(v,(int,bool)) or isinstance(v,str) and re.fullmatch(r"[A-Za-z0-9._/ +:-]{1,140}",v) else "UNKNOWN"
+          for key in ("id","kernelId","kernelVersionId","scriptVersionId","versionNumber","licenseName","isInternetEnabled","accelerator"):
+              if key in kg: print("notebook_"+key+"="+str(safe_id(kg[key])))
+          for key in ("id_no","version","version_number","license_name","license","enable_gpu","enable_internet"):
+              if key in meta: print("meta_"+key+"="+str(safe_id(meta[key])))
+          for k in ("dataset_sources","kernel_sources","competition_sources","model_sources"):
+              vals=meta.get(k,[])
+              if isinstance(vals,list): print(k+"="+json.dumps([safe_id(v) for v in vals]))
+          for d in kg.get("dataSources",[]):
+              if isinstance(d,dict):
+                  print("data_source="+json.dumps({k:safe_id(v) for k,v in d.items() if k in ("sourceId","datasetId","sourceVersionId","modelId","modelInstanceId","sourceType","sourceSlug","sourceName","datasetSlug","versionNumber")}))
+          trees=[ast.parse("".join(c.get("source",[]))) for c in nb["cells"] if c.get("cell_type")=="code"]
+          calls=[]
+          for t in trees:
+              for n in ast.walk(t):
+                  if isinstance(n,ast.Call):
+                      f=n.func
+                      name=f.attr if isinstance(f,ast.Attribute) else f.id if isinstance(f,ast.Name) else ""
+                      if name and re.search(r"(action|sample|choice|predict|prob|frame|screen|image|infer|softmax|argmax|load|from_pretrained|play_live)",name,re.I):
+                          calls.append(name)
+          print("decision_related_calls="+json.dumps(sorted(set(calls))))
+          for t in trees:
+              for n in ast.walk(t):
+                  if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef)) and n.name in ("step","tick","play_live","read"):
+                      print("function="+json.dumps({"name":n.name,"args":[a.arg for a in n.args.args],"calls":sorted({c.func.attr if isinstance(c.func,ast.Attribute) else c.func.id for c in ast.walk(n) if isinstance(c,ast.Call) and isinstance(c.func,(ast.Attribute,ast.Name))})}))
+          # Public author's canonical license, pinned to the previously reviewed model revision.
+          url="https://huggingface.co/nace-ai/drex-max-v1/resolve/a67fa2808b5d91a4db62629beb14eba6d3f3e53c/LICENSE"
+          try:
+              with urllib.request.urlopen(url,timeout=30) as resp: license_data=resp.read(100000)
+              txt=license_data.decode("utf-8")
+              print("author_license_sha256="+hashlib.sha256(license_data).hexdigest())
+              print("author_license_research="+str(bool(re.search(r"research",txt,re.I))))
+              print("author_license_competition="+str(bool(re.search(r"competitions?",txt,re.I))))
+              print("author_license_prizes="+str(bool(re.search(r"prizes?",txt,re.I))))
+              # Report license terms only (public text), never data, notebook source or secrets.
+              for line in txt.splitlines():
+                  if re.search(r"competition|research|redistribut",line,re.I):
+                      print("license_term="+line[:500])
+          except Exception as e:
+              print("license_fetch="+type(e).__name__)
+          print("STATIC_ONLY no GPU no native write no competition source execution")
+          PY
