@@ -1,0 +1,140 @@
+name: GGA-34 public practice outcome interface qualification
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/exp-gga34-practice-outcome-interface.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Guard parallel runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+      - name: Install trusted pinned client and public harness dependencies
+        run: |
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5 playwright==1.60.0 pillow
+          python -m playwright install --with-deps chromium > "$RUNNER_TEMP/gga34-chromium.log" 2>&1 || { echo chromium_install_failed; exit 1; }
+      - name: Read-only official ledger and free allowance, download public practice archive
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          mkdir -p "$RUNNER_TEMP/gga34"
+          python - <<'PY'
+          from kaggle import api
+          from datetime import datetime, timezone, timedelta
+          import subprocess,json,csv,io
+          def cli(*args):
+              p=subprocess.run(["kaggle",*args],capture_output=True,text=True,timeout=60)
+              if p.returncode: raise RuntimeError("read_only_cli_failed")
+              return p.stdout
+          def parse(s):
+              d=datetime.fromisoformat(s.replace("Z","+00:00"))
+              return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+          try:
+              now=datetime.now(timezone.utc);myt=timezone(timedelta(hours=8))
+              ledger=list(csv.DictReader(io.StringIO(cli("competitions","submissions","generalist-gaming-agent","-v","-q"))))
+              prior=[r for r in ledger if r.get("ref")=="59900039"]
+              assert len(prior)==1
+              print("official_original="+json.dumps({k:prior[0].get(k) for k in ("ref","status","publicScore")}))
+              print("official_today_ids="+json.dumps([r["ref"] for r in ledger if parse(r["date"]).astimezone(myt).date()==now.astimezone(myt).date()]))
+              rows=json.loads(cli("quota","--format","json")); g=[r for r in rows if r.get("resource")=="GPU"]
+              assert len(g)==1 and g[0].get("refreshAt")
+              q=api.quota_view().gpu_quota
+              remain=(q.total_time_allowed-q.time_used).total_seconds()/60
+              reserve=q.time_reserved.total_seconds()/60 if hasattr(q,"time_reserved") else None
+              reset=parse(g[0]["refreshAt"]); days=max(1,(reset.astimezone(myt).date()-now.astimezone(myt).date()).days)
+              print("quota="+json.dumps(dict(free_remaining_min=round(remain,3),reserved_min=reserve,paid_scaling=q.is_pay_to_scale_enabled,reset=reset.isoformat(),day_limit_min=round(remain/days,3))))
+          except Exception as e:
+              print("ledger_or_quota_unknown="+type(e).__name__)
+          PY
+          timeout 90s kaggle competitions download -c generalist-gaming-agent -p "$RUNNER_TEMP/gga34" > "$RUNNER_TEMP/gga34/read.log" 2>&1 || { echo public_bundle_read_failed; exit 1; }
+          python -m zipfile -e "$RUNNER_TEMP/gga34/generalist-gaming-agent.zip" "$RUNNER_TEMP/gga34/data" > "$RUNNER_TEMP/gga34/unpack.log" 2>&1 || { echo unpack_failed; exit 1; }
+      - name: Measure actual public practice outcomes, credential-free, no raw content
+        run: |
+          set -eu
+          root="$RUNNER_TEMP/gga34"
+          mapfile -t sources < <(find "$root/data" -type f -path '*/gga/game.py')
+          test "${#sources[@]}" = 1
+          test "$(sha256sum "${sources[0]}" | cut -d' ' -f1)" = aa9cc269215df001d8c889c0b0d3f5249b01f6578c24002021697320734b1527
+          cat > "$root/probe.py" <<'PY'
+          import contextlib, inspect, json, math, re, time
+          from tempfile import TemporaryDirectory
+          from collections.abc import Mapping
+          from gga.game import Game
+          # Only predefined outcome/timing field names and numeric public-practice summaries; never emit raw frame/log content.
+          allowed=re.compile(r"(score|best|minute|reward|value|elapsed|frame|turn|timeout|action|wall|duration|fps|step|success|count|win|loss|point|input)",re.I)
+          def safe(obj,depth=0):
+              if depth>3: return {"type":type(obj).__name__}
+              if type(obj) in (int,float) and math.isfinite(obj): return round(obj,5)
+              if type(obj) is bool: return obj
+              if obj is None: return None
+              if isinstance(obj,Mapping):
+                  return {str(k):safe(v,depth+1) for k,v in obj.items() if isinstance(k,str) and re.fullmatch(r"[A-Za-z0-9_ -]{1,64}",k) and allowed.search(k)}
+              if isinstance(obj,(list,tuple)) and len(obj)<=32:
+                  if all(type(v) in (int,float) and math.isfinite(v) for v in obj): return [round(v,5) for v in obj]
+                  return {"type":type(obj).__name__,"count":len(obj)}
+              return {"type":type(obj).__name__}
+          def snapshot(game, sink):
+              try:
+                  # render_stats may print human-readable output; suppress it, capture only return type/allowlisted summaries.
+                  with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+                      r=game.render_stats()
+                  return {"type":type(r).__name__, "fields":safe(r)}
+              except Exception as e:
+                  return {"error_type":type(e).__name__}
+          def main():
+              for name in ("asteroid_capitalist","blarglike","cavebots","off_line"):
+                  with TemporaryDirectory() as videos, open("/dev/null","w") as sink:
+                      t=time.monotonic(); game=Game(name,video_dir=videos)
+                      n=0;refused=0; terminal=False;before=after=None;error=None
+                      try:
+                          with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+                              game.initialize({"minutes":65/60})
+                              game.tools()
+                          before=snapshot(game,sink)
+                          while not game.is_terminal():
+                              if time.monotonic()-t>210 or n>=1500: raise TimeoutError("local diagnostic cap")
+                              with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+                                  game.get_observation()
+                                  out=game.handle_tool("skip",{})
+                              if out.get("ok") is not True and not game.is_terminal():
+                                  refused+=1; raise RuntimeError("nonterminal refusal")
+                              n+=1
+                              time.sleep(.1)
+                          terminal=game.is_terminal()
+                          after=snapshot(game,sink)
+                      except Exception as e:
+                          error=type(e).__name__
+                      finally:
+                          with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+                              game.stop()
+                      row={"game":name,"turns":n,"terminal":terminal,"refused":refused,"wall_s":round(time.monotonic()-t,3),"before":before,"after":after,"error":error}
+                      print("GGA34 "+json.dumps(row,allow_nan=False),flush=True)
+              print("GGA34 no official score, no native run, no policy change",flush=True)
+          if __name__=="__main__": main()
+          PY
+          cd "$(dirname "$(dirname "${sources[0]}")")"
+          export PYTHONPATH="$PWD"
+          export GGA_HEADLESS=1
+          rc=0
+          timeout 850s python -u "$root/probe.py" > "$root/probe.log" 2>&1 || rc=$?
+          grep -E '^GGA34 (\{|no official)' "$root/probe.log" || true
+          echo "probe_exit=$rc"
+          test "$rc" -eq 0
+          test "$(grep -c '^GGA34 {' "$root/probe.log")" -eq 4
+      - name: Clean private scratch
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/gga34"
