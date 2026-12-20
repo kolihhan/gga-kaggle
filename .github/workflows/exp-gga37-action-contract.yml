@@ -1,0 +1,83 @@
+name: GGA-37 public action contract for GameScaling adapter
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/exp-gga37-action-contract.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    if: github.run_number == 1 && github.run_attempt == 1
+    timeout-minutes: 12
+    steps:
+      - name: Guard parallel runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+      - name: Download public harness using trusted read-only CLI
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+          mkdir -p "$RUNNER_TEMP/gga37"
+          timeout 90s kaggle competitions download -c generalist-gaming-agent -p "$RUNNER_TEMP/gga37" > "$RUNNER_TEMP/gga37/read.log" 2>&1 || { echo public_bundle_read_failed; exit 1; }
+          python -m zipfile -e "$RUNNER_TEMP/gga37/generalist-gaming-agent.zip" "$RUNNER_TEMP/gga37/data" > "$RUNNER_TEMP/gga37/unpack.log" 2>&1 || { echo unpack_failed; exit 1; }
+      - name: Compare public action interface metadata only
+        run: |
+          set -eu
+          python - <<'PY'
+          import os,ast,hashlib,json
+          from pathlib import Path
+          root=Path(os.environ["RUNNER_TEMP"])/"gga37"/"data"
+          gs=list(root.rglob("gga/game.py")); assert len(gs)==1
+          game=gs[0]; h=hashlib.sha256(game.read_bytes()).hexdigest()
+          assert h=="aa9cc269215df001d8c889c0b0d3f5249b01f6578c24002021697320734b1527"
+          print("GGA37 game_sha="+h,flush=True)
+          names={"tools","handle_tool","sequence","_sequence","press_key","_press_key","click","_click","move","_move","scroll","_scroll","apply_action","_apply_action","execute_action","_execute_action","step","_execute_sequence","hold_keys","_hold_keys","get_tools","validate_action","_validate_action","_handle_sequence"}
+          keys={"name","type","properties","required","minimum","maximum","minItems","maxItems","enum","items","additionalProperties","parameters","function","duration","duration_ms","duration_s","seconds","ms","key","keys","button","buttons","x","y","dx","dy","relative","absolute","scroll","wait","steps","actions","sequence","press_key","click","move","skip","hold","release"}
+          tools={"sequence","press_key","click","move","skip","scroll","hold","release","wait","key_down","key_up"}
+          def safeval(n):
+              if isinstance(n,ast.Constant) and (isinstance(n.value,(int,float,bool)) or n.value in keys): return n.value
+              if isinstance(n,ast.Name): return n.id
+              if isinstance(n,ast.List): return [safeval(x) for x in n.elts if safeval(x) is not None][:30]
+              return None
+          found=0
+          for file in [game]+[game.parent/n for n in ("actions.py","action.py","tools.py","types.py","schema.py") if (game.parent/n).is_file()]:
+              tree=ast.parse(file.read_text())
+              for node in ast.walk(tree):
+                  if not isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef)): continue
+                  low=node.name.lower()
+                  if node.name not in names and not any(x in low for x in ("sequence","handle_tool","key_down","key_up","mouse","duration","action_schema")): continue
+                  found+=1; ds=[]
+                  for d in ast.walk(node):
+                      if isinstance(d,ast.Dict):
+                          pairs={k.value:safeval(v) for k,v in zip(d.keys,d.values) if isinstance(k,ast.Constant) and k.value in keys}
+                          if pairs: ds.append({"line":d.lineno,"fields":pairs})
+                  comps=[]
+                  for c in ast.walk(node):
+                      if isinstance(c,ast.Compare):
+                          vals=[safeval(c.left)]+[safeval(x) for x in c.comparators]
+                          if any(type(x) in (int,float) for x in vals) and any(isinstance(x,str) and any(y in x.lower() for y in ("duration","time","steps","len","ms","key","action")) for x in vals): comps.append({"line":c.lineno,"values":vals,"ops":[type(o).__name__ for o in c.ops]})
+                  calls=[]
+                  for c in ast.walk(node):
+                      if isinstance(c,ast.Call):
+                          f=c.func.attr if isinstance(c.func,ast.Attribute) else c.func.id if isinstance(c.func,ast.Name) else ""
+                          if f in tools or f in ("sleep","down","up","wheel","clamp","press"): calls.append({"line":c.lineno,"call":f,"keyword":[x.arg for x in c.keywords]})
+                  print("GGA37 "+json.dumps(dict(file=file.name,method=node.name,line=node.lineno,params=[x.arg for x in node.args.args+node.args.kwonlyargs],schema=ds[:25],numeric_comparisons=comps[:20],calls=calls[:25]),ensure_ascii=False),flush=True)
+          print("GGA37 methods_found="+str(found),flush=True)
+          assert found>0
+          print("GGA37 static public API metadata only; no game execution, no model, no hidden data",flush=True)
+          PY
+      - name: Cleanup
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/gga37"
