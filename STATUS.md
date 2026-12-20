@@ -11,6 +11,13 @@ One-shot [launch + same-job readback](.github/workflows/exp-gga23-prefetch.yml).
 
 Hypothesis: weight reads currently begin after environment preparation. Starting the same eight-reader prefetch before preparation may hide cold I/O, or contention may slow boot. Compared with stock Ready840 change only this order. Freeze model, image, wheels, hardware, cache policy, actor, coach and gateway. Capture relative launch, child exit, relaunch, health, warm-up, readiness, turns, refusals, wall times and Parquet marker. CPU build and reversal first. One private offline run after verified free budget, expected 41–55 min, cap 3600 s, per game 600 s. Stop on drift, unknown receipt or failed gate. Require readiness by 840 s, COMPLETE, 4/4 callbacks, zero nonterminal refusals and gateway artifact before further consideration. A single pass establishes feasibility only, no paired speedup or score claim. No submission.
 
+### Next · GGA-24 · offline engineering result, no second launch
+
+- [Reproducible method test and reversible patch](scripts/scene_notes.py). Run `python scripts/scene_notes.py gga-v21-generic-only.ipynb` on the verified generic-only V21 (fd3ffb6f…e407a). Input is the rebuild output before the runtime patch. The actual QwenAgent._read_advice and _act_prompt are used, with unrelated rendering helpers stubbed. No game data or model run.
+- Mechanism: after BIG_CHANGE the old coach reply is marked allow_actions=False. Controller and turn operations are suppressed, yet SCREEN and PLAN still enter the actor's notes. GGA-24 changes only that projection for ineligible replies, retaining LEARNED, journal and score history. Stale learned content and the separate journal remain possible. Unlike the retired delivery-order and TTL tests, this tests propagation into the actual prompt.
+- Exhaustive 16 combinations of four field-presence flags for each eligibility state. Ineligible new SCREEN/PLAN text propagated in 12/16 control requests vs 0/16 modified. Eligible requests identical 16/16. Journal, score and controller/turn dispatch unchanged 32/32. No evidence on real frequency or score. These counts reflect the constructed inputs, not a real stale rate.
+- Only after 23 terminal: if boot failed, investigate first missing boot stage and retain the stock actor. If boot and four games qualify, use the same verified runtime and apply only `candidate(source)` to the QwenAgent cell. Count ineligible late replies with nonempty SCREEN/PLAN and actual actor requests reached before a new reply. Require ≥1 real change, 4/4 games, same limits, zero refusals and intact gateway. Otherwise STOP. No scoring claim without proper comparison. No automatic submission.
+
 ---
 
 
