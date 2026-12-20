@@ -1,0 +1,77 @@
+name: GGA-35 resolve public metric call contract
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/exp-gga35-metric-call-contract.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - name: Guard concurrent actions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+      - run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Obtain exact organizer public practice archive
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          mkdir -p "$RUNNER_TEMP/gga35"
+          timeout 90s kaggle competitions download -c generalist-gaming-agent -p "$RUNNER_TEMP/gga35" > "$RUNNER_TEMP/gga35/fetch.log" 2>&1 || { echo public_package_read_failed; exit 1; }
+      - name: Recover signature, return schema and documented call sites only
+        run: |
+          python - <<'PY'
+          import ast, hashlib, json, os, pathlib, re, zipfile
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])/"gga35"
+          metric=re.compile(r"score|reward|stat|best_by_minute|outcome|point",re.I)
+          def symbol(n):
+              if isinstance(n, ast.Name): return n.id
+              if isinstance(n, ast.Attribute): return symbol(n.value)+"."+n.attr
+              if isinstance(n, ast.Constant):
+                  return type(n.value).__name__
+              if isinstance(n, ast.Call): return symbol(n.func)+"()"
+              return type(n).__name__
+          def args(n):
+              a=n.args
+              return {"positional":[x.arg for x in a.posonlyargs+a.args],"required_positional":len(a.posonlyargs+a.args)-len(a.defaults),"keyword_only":[x.arg for x in a.kwonlyargs],"required_keyword_only":[x.arg for x,d in zip(a.kwonlyargs,a.kw_defaults) if d is None]}
+          with zipfile.ZipFile(root/"generalist-gaming-agent.zip") as z:
+              names=[n for n in z.namelist() if n.endswith("/gga/game.py") or n=="gga/game.py"]
+              assert len(names)==1
+              raw=z.read(names[0]); assert hashlib.sha256(raw).hexdigest()=="aa9cc269215df001d8c889c0b0d3f5249b01f6578c24002021697320734b1527"
+              tree=ast.parse(raw)
+              for n in ast.walk(tree):
+                  if isinstance(n,ast.FunctionDef) and metric.search(n.name):
+                      ret=[]
+                      for x in ast.walk(n):
+                          if isinstance(x,ast.Return):
+                              v=x.value
+                              ret.append({"line":x.lineno,"shape":type(v).__name__,"fields":[k.value for k in v.keys if isinstance(k,ast.Constant) and isinstance(k.value,str) and re.fullmatch(r"[\w -]{1,60}",k.value)] if isinstance(v,ast.Dict) else [symbol(z) for z in v.elts] if isinstance(v,(ast.Tuple,ast.List)) else [symbol(v)]})
+                      print("METRIC_CONTRACT "+json.dumps(dict(method=n.name,line=n.lineno,args=args(n),returns=ret)))
+              # Only public Python harness package, no game content, images, hidden inputs, or raw source lines.
+              files=[p for p in z.namelist() if re.search(r"(?:^|/)gga/[^/]+\.py$",p) and z.getinfo(p).file_size<1000000]
+              count=0
+              for p in files:
+                  tr=ast.parse(z.read(p))
+                  for n in ast.walk(tr):
+                      if isinstance(n,ast.Call) and isinstance(n.func,ast.Attribute) and n.func.attr=="render_stats":
+                          print("RENDER_USAGE "+json.dumps(dict(file=pathlib.PurePosixPath(p).name,line=n.lineno,args=[symbol(a) for a in n.args],kwargs=[k.arg for k in n.keywords])))
+                          count+=1
+              print("RENDER_CALLSITE_COUNT="+str(count))
+          print("No gameplay, no model, no official score; static call contract only")
+          PY
+      - name: Clean private scratch
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/gga35"
