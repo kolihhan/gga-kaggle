@@ -1,0 +1,86 @@
+name: GGA-32 decision starter static qualification
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/exp-gga32-decision-starter-source.yml]
+permissions:
+  actions: read
+concurrency:
+  group: gga-research-single
+  cancel-in-progress: false
+jobs:
+  source:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Verify idle repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+          done
+      - run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Locate and pull exactly named public starter, no execution
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          mkdir -p "$RUNNER_TEMP/gga32-public"
+          export GGA32_ROOT="$RUNNER_TEMP/gga32-public"
+          python - <<'PY'
+          import csv, io, json, os, pathlib, re, subprocess
+          root=pathlib.Path(os.environ["GGA32_ROOT"])
+          def read(*args):
+              p=subprocess.run(["kaggle",*args],capture_output=True,text=True,timeout=90)
+              if p.returncode:
+                  raise RuntimeError("public_source_cli_failed")
+              return p.stdout
+          out=read("kernels","list","--competition","generalist-gaming-agent","--search","Drex Max Decision Model","--page-size","100","-v")
+          rows=list(csv.DictReader(io.StringIO(out)))
+          target=[r for r in rows if re.sub(r"[^a-z0-9]+"," ",str(r.get("title","")).lower()).strip()=="gga starter drex max decision model"]
+          print("source_search_rows="+str(len(rows)))
+          if len(target)!=1:
+              print("exact_title_matches="+str(len(target)))
+              raise SystemExit(4)
+          ref=target[0].get("ref","")
+          assert re.fullmatch(r"[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+",ref)
+          (root/"ref.txt").write_text(ref)
+          print("public_candidate_ref="+ref)
+          read("kernels","pull",ref,"-p",str(root),"-m")
+          PY
+      - name: Inspect public metadata and AST without credentials or imports
+        run: |
+          set -eu
+          python - <<'PY'
+          import ast, hashlib, json, pathlib, os, re
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])/"gga32-public"
+          ref=(root/"ref.txt").read_text()
+          meta=json.loads((root/"kernel-metadata.json").read_text())
+          assert meta.get("id")==ref and meta.get("is_private") in (False,"false"),"public_identity_not_confirmed"
+          files=list(root.glob("*.ipynb"))
+          assert len(files)==1
+          raw=files[0].read_bytes()
+          nb=json.loads(raw)
+          cells=nb.get("cells",[])
+          code=[ "".join(c.get("source",[])) for c in cells if c.get("cell_type")=="code"]
+          trees=[]
+          unparsed=0
+          for cell in code:
+              try: trees.append(ast.parse(cell))
+              except SyntaxError: unparsed+=1
+          names=sorted({n.name for t in trees for n in ast.walk(t) if isinstance(n,(ast.FunctionDef,ast.ClassDef)) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}",n.name)})
+          licenses=meta.get("license_name") or meta.get("license") or "UNKNOWN"
+          if not isinstance(licenses,str) or not re.fullmatch(r"[A-Za-z0-9 ._()+/-]{1,100}",licenses): licenses="UNKNOWN"
+          kg=nb.get("metadata",{}).get("kaggle",{})
+          safe={"ref":ref,"sha256":hashlib.sha256(raw).hexdigest(),"cells":len(code),"ast_cells":len(trees),"unparsed":unparsed,
+                "license_metadata":licenses,"offline":kg.get("isInternetEnabled") is False,
+                "source_count":len(kg.get("dataSources",[])),"has_gateway":any("GGAInferenceServer" in s for s in code),
+                "function_class_names":names[:100]}
+          print("gga32_source="+json.dumps(safe,allow_nan=False))
+          print("static qualification only; no notebook code executed, no source or model published, no native write")
+          PY
