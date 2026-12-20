@@ -1,0 +1,60 @@
+name: GGA-33 official practice clock contract
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/exp-gga33-clock-contract.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Guard concurrent actions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+          done
+      - run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Obtain official public practice package, no execution
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          mkdir -p "$RUNNER_TEMP/gga33"
+          timeout 90s kaggle competitions download -c generalist-gaming-agent -p "$RUNNER_TEMP/gga33" > "$RUNNER_TEMP/gga33/fetch.log" 2>&1 || { echo official_public_package_read_failed; exit 1; }
+      - name: Inspect only known public game module AST
+        run: |
+          set -eu
+          python - <<'PY'
+          import ast, hashlib, json, os, pathlib, re, zipfile
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])/"gga33"
+          with zipfile.ZipFile(root/"generalist-gaming-agent.zip") as z:
+              names=[n for n in z.namelist() if n.endswith("/gga/game.py") or n=="gga/game.py"]
+              assert len(names)==1
+              raw=z.read(names[0])
+          digest=hashlib.sha256(raw).hexdigest()
+          assert digest=="aa9cc269215df001d8c889c0b0d3f5249b01f6578c24002021697320734b1527"
+          print("practice_game_module_sha256="+digest)
+          tree=ast.parse(raw)
+          terms=r"(time|minute|second|clock|start|end|deadline|terminal|duration|elapsed|frame|tick|finish|init|stop)"
+          def names(n):
+              return sorted({x.attr if isinstance(x,ast.Attribute) else x.id for x in ast.walk(n) if isinstance(x,(ast.Attribute,ast.Name)) and re.search(terms,x.attr if isinstance(x,ast.Attribute) else x.id,re.I)})
+          def numbers(n):
+              return sorted({x.value for x in ast.walk(n) if isinstance(x,ast.Constant) and type(x.value) in (int,float) and 0<=x.value<=36000})
+          for node in ast.walk(tree):
+              if isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef)) and re.search(terms,node.name,re.I):
+                  relevant=[]
+                  for s in ast.walk(node):
+                      if isinstance(s,(ast.Assign,ast.AnnAssign,ast.Compare,ast.Return,ast.Call)) and names(s):
+                          relevant.append({"line":s.lineno,"kind":type(s).__name__,"clock_identifiers":names(s),"numeric_constants":numbers(s)})
+                  if relevant:
+                      print("clock_evidence="+json.dumps({"function":node.name,"line":node.lineno,"evidence":relevant[:45]}))
+          print("STATIC_ONLY no module execution, no GPU, no competition data published")
+          PY
