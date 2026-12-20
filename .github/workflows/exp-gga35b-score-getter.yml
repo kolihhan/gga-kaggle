@@ -1,0 +1,118 @@
+name: GGA-35B verify official getter on public practice
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/exp-gga35b-score-getter.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    if: github.run_number == 1 && github.run_attempt == 1
+    timeout-minutes: 12
+    steps:
+      - name: Guard parallel runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+      - name: Install trusted pinned client and public harness dependencies
+        run: |
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5 playwright==1.60.0 pillow
+          python -m playwright install --with-deps chromium > "$RUNNER_TEMP/gga35b-chromium.log" 2>&1 || { echo chromium_install_failed; tail -n 18 "$RUNNER_TEMP/gga35b-chromium.log"; exit 1; }
+      - name: Read-only official ledger and free allowance, download public practice archive
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          mkdir -p "$RUNNER_TEMP/gga35b"
+          python - <<'PY'
+          from kaggle import api
+          from datetime import datetime, timezone, timedelta
+          import subprocess,json,csv,io
+          def cli(*args):
+              p=subprocess.run(["kaggle",*args],capture_output=True,text=True,timeout=60)
+              if p.returncode: raise RuntimeError("read_only_cli_failed")
+              return p.stdout
+          def parse(s):
+              d=datetime.fromisoformat(s.replace("Z","+00:00"))
+              return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+          try:
+              now=datetime.now(timezone.utc);myt=timezone(timedelta(hours=8))
+              ledger=list(csv.DictReader(io.StringIO(cli("competitions","submissions","generalist-gaming-agent","-v","-q"))))
+              prior=[r for r in ledger if r.get("ref")=="59900039"]
+              assert len(prior)==1
+              print("official_original="+json.dumps({k:prior[0].get(k) for k in ("ref","status","publicScore")}))
+              print("official_today_ids="+json.dumps([r["ref"] for r in ledger if parse(r["date"]).astimezone(myt).date()==now.astimezone(myt).date()]))
+              rows=json.loads(cli("quota","--format","json")); g=[r for r in rows if r.get("resource")=="GPU"]
+              assert len(g)==1 and g[0].get("refreshAt")
+              q=api.quota_view().gpu_quota
+              remain=(q.total_time_allowed-q.time_used).total_seconds()/60
+              reserve=q.time_reserved.total_seconds()/60 if hasattr(q,"time_reserved") else None
+              reset=parse(g[0]["refreshAt"]); days=max(1,(reset.astimezone(myt).date()-now.astimezone(myt).date()).days)
+              print("quota="+json.dumps(dict(free_remaining_min=round(remain,3),reserved_min=reserve,paid_scaling=q.is_pay_to_scale_enabled,reset=reset.isoformat(),day_limit_min=round(remain/days,3))))
+          except Exception as e:
+              print("ledger_or_quota_unknown="+type(e).__name__)
+          PY
+          timeout 90s kaggle competitions download -c generalist-gaming-agent -p "$RUNNER_TEMP/gga35b" > "$RUNNER_TEMP/gga35b/read.log" 2>&1 || { echo public_bundle_read_failed; exit 1; }
+          python -m zipfile -e "$RUNNER_TEMP/gga35b/generalist-gaming-agent.zip" "$RUNNER_TEMP/gga35b/data" > "$RUNNER_TEMP/gga35b/unpack.log" 2>&1 || { echo unpack_failed; exit 1; }
+      - name: Verify get_score on completed public practice only
+        run: |
+          set -eu
+          root="$RUNNER_TEMP/gga35b"
+          mapfile -t sources < <(find "$root/data" -type f -path '*/gga/game.py')
+          test "${#sources[@]}" = 1
+          test "$(sha256sum "${sources[0]}" | cut -d' ' -f1)" = aa9cc269215df001d8c889c0b0d3f5249b01f6578c24002021697320734b1527
+          cat > "$root/probe.py" <<'PY'
+          import contextlib, inspect, json, math, time, traceback
+          from tempfile import TemporaryDirectory
+          from gga.game import Game
+          assert list(inspect.signature(Game.get_score).parameters)==["self"]
+          # Score is used solely as an evaluation observation outside policy/decision loop; no state is used as an input.
+          def score(game,sink):
+              try:
+                  with contextlib.redirect_stdout(sink),contextlib.redirect_stderr(sink):
+                      value=game.get_score()
+                  return {"type":type(value).__name__,"value": round(value,6) if type(value) in (int,float) and math.isfinite(value) else None}
+              except Exception as e:
+                  frames=traceback.extract_tb(e.__traceback__)
+                  return {"error_type":type(e).__name__,"last_line":frames[-1].lineno if frames else None}
+          for name in ("asteroid_capitalist","blarglike","cavebots","off_line"):
+              with TemporaryDirectory() as videos,open("/dev/null","w") as sink:
+                  t=time.monotonic(); game=Game(name,video_dir=videos); turns=0;terminal=False;before=None;after=None;err=None
+                  try:
+                      with contextlib.redirect_stdout(sink),contextlib.redirect_stderr(sink):
+                          game.initialize({"minutes":15/60}); game.tools()
+                          while not game.is_terminal():
+                              if time.monotonic()-t>105 or turns>=500: raise TimeoutError("diagnostic cap")
+                              game.get_observation(); out=game.handle_tool("skip",{})
+                              if out.get("ok") is not True and not game.is_terminal(): raise RuntimeError("refused")
+                              turns+=1;time.sleep(.1)
+                          terminal=game.is_terminal()
+                      if terminal: before=score(game,sink)
+                  except Exception as e: err=type(e).__name__
+                  finally:
+                      with contextlib.redirect_stdout(sink),contextlib.redirect_stderr(sink): game.stop()
+                  if terminal: after=score(game,sink)
+                  print("GGA35B "+json.dumps(dict(game=name,terminal=terminal,turns=turns,wall_s=round(time.monotonic()-t,3),at_terminal=before,after_stop=after,error=err),allow_nan=False),flush=True)
+                  # Stop immediately on first missing result: no repeated neutral episodes to qualify an unavailable getter.
+                  if not terminal or not any(isinstance(x,dict) and type(x.get("value")) in (int,float) for x in (before,after)): break
+          print("GGA35B no native run, no official score, no model or policy change",flush=True)
+          PY
+          cd "$(dirname "$(dirname "${sources[0]}")")"
+          export PYTHONPATH="$PWD" GGA_HEADLESS=1
+          rc=0
+          timeout 460s python -u "$root/probe.py" > "$root/probe.log" 2>&1 || rc=$?
+          grep -E '^GGA35B (\{|no native)' "$root/probe.log" || true
+          echo "probe_exit=$rc"
+          test "$rc" -eq 0
+      - name: Clean private scratch
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/gga35b"
