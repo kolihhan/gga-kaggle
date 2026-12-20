@@ -1,0 +1,154 @@
+# GGA-26 stopped in play with an ambiguous TimeoutError. Is 90s our watchdog?
+# One unchanged public 30s neutral-input practice fixture; change only wall cap 90s vs 150s.
+# Positive: watchdog at 90s, terminal after 90s with 150s cap, init difference no more than 5s.
+# Otherwise inconclusive; classify the exact call and do not extend again. No native write or score.
+name: GGA-27 public practice watchdog attribution (CPU)
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/exp-gga27-practice-watchdog.yml]
+permissions:
+  actions: read
+concurrency:
+  group: gga-research-single
+  cancel-in-progress: false
+jobs:
+  measure:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    steps:
+      - name: Exclude competing repository work
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            test -z "$(printf '%s\n' "$ids" | grep -v -x "$GITHUB_RUN_ID" | sed '/^$/d')"
+          done
+      - name: Exercise timing boundaries before using the harness
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/gga27/data" "$RUNNER_TEMP/gga27/config"
+          cat > "$RUNNER_TEMP/gga27/timing.py" <<'PY'
+          import json, sys, time
+          from tempfile import TemporaryDirectory
+
+          def arm(factory, cap, clock=time.monotonic, pause=time.sleep):
+              t0 = clock()
+              stage, turns, game = "construct", 0, None
+              init = None
+              outcome, err = "UNKNOWN", None
+              with TemporaryDirectory() as videos:
+                  try:
+                      game = factory("blarglike", video_dir=videos)
+                      stage = "initialize"
+                      game.initialize({"minutes": 0.5})
+                      init = clock() - t0
+                      stage = "tools"
+                      game.tools()
+                      while True:
+                          stage = "terminal"
+                          if game.is_terminal():
+                              outcome = "TERMINAL" if turns else "NO_TURNS"
+                              break
+                          if clock() - t0 > cap:
+                              outcome = "WATCHDOG"
+                              break
+                          if turns >= 1500:
+                              outcome = "TURN_CAP"
+                              break
+                          stage = "observation"
+                          game.get_observation()
+                          stage = "action"
+                          response = game.handle_tool("skip", {})
+                          if response.get("ok") is not True and not game.is_terminal():
+                              outcome = "REFUSAL"
+                              break
+                          turns += 1
+                          pause(0.1)
+                  except Exception as error:
+                      outcome, err = "CALL_ERROR", type(error).__name__
+                  loop_end = clock() - t0
+                  if game is not None:
+                      try:
+                          game.stop()
+                      except Exception as error:
+                          return dict(cap=cap, outcome="CALL_ERROR", stage="stop",
+                                      error=type(error).__name__, turns=turns)
+              return dict(cap=cap, outcome=outcome, stage=stage, error=err, turns=turns,
+                          init_s=None if init is None else round(init,3),
+                          loop_end_s=round(loop_end,3), wall_s=round(clock()-t0,3))
+
+          if sys.argv[1] == "selftest":
+              class Mock:
+                  n = 0
+                  closed = False
+                  def __init__(self, name, *, video_dir): pass
+                  def initialize(self, args): assert args == {"minutes":0.5}
+                  def tools(self): pass
+                  def is_terminal(self): return self.n == 2
+                  def get_observation(self): pass
+                  def handle_tool(self, action, args):
+                      assert action == "skip" and args == {}
+                      self.n += 1
+                      return {"ok":True}
+                  def stop(self): self.closed = True
+              def simulate(cap):
+                  fake = Mock("fixture",video_dir=None)
+                  ticks = iter([0,1,2,95,112,113])
+                  row = arm(lambda *_a, **_k: fake, cap, lambda: next(ticks), lambda _:None)
+                  assert fake.closed
+                  return row["outcome"]
+              assert [simulate(90), simulate(150)] == ["WATCHDOG","TERMINAL"]
+              print("GGA27_TEST watchdog_distinguished=true")
+          else:
+              from gga.game import Game
+              rows = []
+              for cap in (90,150):
+                  rows.append(arm(Game,cap))
+                  print("GGA27 " + json.dumps(rows[-1]),flush=True)
+              a,b = rows
+              rescued = (a["outcome"] == "WATCHDOG" and b["outcome"] == "TERMINAL"
+                         and b["loop_end_s"] > 90
+                         and abs(a["init_s"] - b["init_s"]) <= 5)
+              print("GGA27_RESULT " + ("WATCHDOG_REPRODUCED" if rescued else "INCONCLUSIVE"))
+          PY
+          python "$RUNNER_TEMP/gga27/timing.py" selftest
+      - name: Install the established local CPU practice dependencies
+        run: |
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5 playwright==1.60.0 pillow
+          python -m playwright install --with-deps chromium > "$RUNNER_TEMP/gga27/chromium.log" 2>&1 || { echo chromium_install_failed; exit 1; }
+      - name: Read official practice package into temporary runner storage
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$RUNNER_TEMP/gga27"
+          export KAGGLE_CONFIG_DIR="$root/config"
+          timeout 90s kaggle competitions download -c generalist-gaming-agent -p "$root" > "$root/read.log" 2>&1 || { echo official_package_read_failed; exit 1; }
+          python -m zipfile -e "$root/generalist-gaming-agent.zip" "$root/data" > "$root/unpack.log" 2>&1 || { echo official_package_unpack_failed; exit 1; }
+      - name: Measure paired lifecycles without Kaggle credentials or GPU
+        env:
+          GGA_HEADLESS: '1'
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga27"
+          mapfile -t sources < <(find "$root/data" -type f -path '*/gga/game.py')
+          test "${#sources[@]}" = 1 || { echo official_practice_harness_unavailable_or_ambiguous; exit 1; }
+          hash=$(sha256sum "${sources[0]}" | cut -d' ' -f1)
+          test "$hash" = aa9cc269215df001d8c889c0b0d3f5249b01f6578c24002021697320734b1527 || { echo public_game_module_hash_mismatch; exit 1; }
+          cd "$(dirname "$(dirname "${sources[0]}")")"
+          export PYTHONPATH="$PWD"
+          rc=0
+          timeout 360s python -u "$root/timing.py" run > "$root/probe.log" 2>&1 || rc=$?
+          grep -E '^GGA27(_RESULT)? ' "$root/probe.log" || true
+          echo "practice_exit=$rc"
+          test "$rc" -eq 0
+          test "$(grep -c '^GGA27 {' "$root/probe.log")" -eq 2
+      - name: Remove all temporary files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/gga27"
