@@ -1,0 +1,57 @@
+name: GGA-32B disambiguate public starter authors
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/exp-gga32b-public-source-identities.yml]
+permissions:
+  actions: read
+concurrency:
+  group: gga-research-single
+  cancel-in-progress: false
+jobs:
+  source:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Verify idle repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+          done
+      - run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Locate and pull exactly named public starter, no execution
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          mkdir -p "$RUNNER_TEMP/gga32-public"
+          export GGA32_ROOT="$RUNNER_TEMP/gga32-public"
+          python - <<'PY'
+          import csv, io, json, os, pathlib, re, subprocess
+          root=pathlib.Path(os.environ["GGA32_ROOT"])
+          def read(*args):
+              p=subprocess.run(["kaggle",*args],capture_output=True,text=True,timeout=90)
+              if p.returncode:
+                  raise RuntimeError("public_source_cli_failed")
+              return p.stdout
+          out=read("kernels","list","--competition","generalist-gaming-agent","--search","Drex Max Decision Model","--page-size","100","-v")
+          rows=list(csv.DictReader(io.StringIO(out)))
+          target=[r for r in rows if re.sub(r"[^a-z0-9]+"," ",str(r.get("title","")).lower()).strip()=="gga starter drex max decision model"]
+          print("source_search_rows="+str(len(rows)))
+          for t in target:
+              ref=t.get("ref","")
+              if not re.fullmatch(r"[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+",ref): continue
+              safe={"ref":ref,"title":"GGA Starter: Drex Max Decision Model"}
+              for key in ("lastRunTime","author","totalVotes"):
+                  value=str(t.get(key,""))
+                  if re.fullmatch(r"[A-Za-z0-9 _.,:+/-]{1,100}",value):
+                      safe[key]=value
+              print("public_title_match="+json.dumps(safe))
+          print("No source selected by title alone; verify first-party attribution before pull")
+          PY
