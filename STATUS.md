@@ -1,5 +1,14 @@
 # GGA current status
-> **Dot V2 · 2026-12-18 MYT** 执行前先读 [CONTEXT.md](CONTEXT.md) 的 Dot V2 执行顺序和 Ready840 回执检查。原单未明只对账，禁止重复启动。 保留原排程与授权。
+> Read [CONTEXT.md](CONTEXT.md) first. Below the current entry is historical evidence only.
+
+## Current · GGA-23 · 2026-12-20 MYT
+
+One-shot [launch + same-job readback](.github/workflows/exp-gga23-prefetch.yml). 19B, 21, 22 closed. Inspect the new job first. No duplicate saves.
+
+Hypothesis: weight reads currently begin after environment preparation. Starting the same eight-reader prefetch before preparation may hide cold I/O, or contention may slow boot. Compared with stock Ready840 change only this order. Freeze model, image, wheels, hardware, cache policy, actor, coach and gateway. Capture relative launch, child exit, relaunch, health, warm-up, readiness, turns, refusals, wall times and Parquet marker. CPU build and reversal first. One private offline run after verified free budget, expected 41–55 min, cap 3600 s, per game 600 s. Stop on drift, unknown receipt or failed gate. Require readiness by 840 s, COMPLETE, 4/4 callbacks, zero nonterminal refusals and gateway artifact before further consideration. A single pass establishes feasibility only, no paired speedup or score claim. No submission.
+
+---
+
 
 ## Dot V2 · 2026-12-20 05:30 MYT — resolve stale queue eligibility
 
