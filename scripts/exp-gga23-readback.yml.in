@@ -1,0 +1,107 @@
+name: GGA-23 exact existing V1 readback only
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/exp-gga23-readback.yml]
+permissions:
+  actions: read
+concurrency:
+  group: gga-research-single
+  cancel-in-progress: false
+jobs:
+  readback:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify MYT allowance and idle repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(TZ=Asia/Kuala_Lumpur date +%Y%m%d)" -ge 20261221
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+          done
+          midnight=$(TZ=Asia/Kuala_Lumpur date -d 'today 00:00' +%s)
+          since=$(date -u -d "@$midnight" +%FT%TZ)
+          gh api --method GET --paginate "repos/$GITHUB_REPOSITORY/actions/runs" -f created=">=$since" -f per_page=100 --jq '.workflow_runs[] | [.id,.path] | @tsv' > "$RUNNER_TEMP/runs"
+          awk -F '\t' -v id="$GITHUB_RUN_ID" '$1==id {self=1} $1!=id && tolower($2) ~ /(monitor|readback|native-v1-status|fixture)/ {found=1} END {exit (!self || found)}' "$RUNNER_TEMP/runs"
+      - run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Collect numeric startup and practice evidence without submitting or saving
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          python -u - <<'PY'
+          import json, math, re
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelSessionStatusRequest
+          # Follow this accepted V1 only. Never issue another write.
+          from kagglesdk.kernels.types.kernels_api_service import ApiListKernelSessionOutputRequest
+          def read_exact(ref, output=False):
+              req = ApiListKernelSessionOutputRequest() if output else ApiGetKernelSessionStatusRequest()
+              req.user_name, req.kernel_slug, req.version_label = *ref.split('/'), 'v1'
+              with api.build_kaggle_client() as client:
+                  svc = client.kernels.kernels_api_client
+                  if not output:
+                      return svc.get_kernel_session_status(req).status.name
+                  raw = svc.list_kernel_session_output(req).log or ''
+              try:
+                  events = json.loads(raw)
+              except ValueError:
+                  events = None
+              if isinstance(events, list):
+                  raw = '\n'.join(str(x.get('data','')) for x in events if isinstance(x,dict) and x.get('stream_name')=='stdout')
+              return raw.splitlines()
+
+
+          ref = 'kolihhan/gga-exp23-prefetch-20261220'
+          print("read GGA-23 #153472843 V1",flush=True)
+          native = read_exact(ref)
+          if native not in {"COMPLETE","ERROR","CANCELED","CANCELLED","CANCEL_ACKNOWLEDGED"}:
+              print("WAIT" if native in {"RUNNING","QUEUED","PENDING","INITIALIZING"} else "UNKNOWN")
+              raise SystemExit(0)
+          print("terminal="+native,flush=True)
+          lines=read_exact(ref,True)
+          events={}
+          summary=None
+          games={}
+          gateway=False
+          duration=None
+          def seconds(x):
+              assert type(x) in (int,float) and math.isfinite(x) and 0<=x<=7200
+              return round(x,3)
+          for raw in lines:
+              line=raw.strip()
+              phase=re.fullmatch(r"boot23=(prefetch|prepare|prepared|spawn|healthy|warm) (\d+(?:\.\d+)?)",line)
+              if phase:
+                  events.setdefault(phase[1],seconds(float(phase[2])))
+              elif line.startswith("boot23_summary="):
+                  v=json.loads(line.split("=",1)[1])
+                  assert summary is None and type(v['relaunches'])==int and type(v['ready'])==type(v['present'])==bool
+                  assert v['exit_code'] is None or type(v['exit_code'])==int
+                  summary={k:v[k] for k in ['ready','present','relaunches','exit_code']}
+                  summary.update(elapsed=seconds(v['elapsed']),session=seconds(v['session']))
+              elif line.startswith('{"game":'):
+                  v=json.loads(line)
+                  name=v["game"]
+                  assert name in ('asteroid_capitalist','blarglike','cavebots','off_line') and name not in games
+                  assert type(v["turns"])==type(v["refused"])==int and 0<=v["refused"]<=v["turns"]
+                  games[name]=[v["turns"],v["refused"]]+[seconds(v[k]) for k in ("init_s","play_s","cleanup_s","wall_seconds")]
+              elif line=="official_local_gateway_parquet_verified":
+                  gateway=True
+              elif line.startswith("session23= "):
+                  duration=seconds(float(line.split()[1]))
+          ok=(native=="COMPLETE" and summary and summary["ready"] and summary["elapsed"]<=840 and
+              events.keys()>={"prefetch","prepare","prepared","spawn","healthy","warm"} and
+              len(games)==4 and all(v[0]>0 and v[1]==0 for v in games.values()) and gateway and
+              duration is not None and duration<=3600)
+          result=dict(boot=summary,first_seconds=events,games=games,gateway_marker=gateway,session_s=duration)
+          verdict="REVIEW timing only" if ok else "STOP or incomplete"
+          safe=json.dumps(result,allow_nan=False)
+          print("gga23_aggregate="+safe,flush=True)
+
+          print("decision="+verdict)
+          PY

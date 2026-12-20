@@ -3,7 +3,10 @@
 
 ## Current · GGA-23 · 2026-12-20 MYT
 
-- [Actions 50574765550](https://github.com/kolihhan/gga-kaggle/actions/runs/50574765550) · [GGA-23 V1](https://www.kaggle.com/code/kolihhan/gga-exp23-prefetch-20261220) #153472843 accepted. This Actions job owns readback. Do not resave.
+- **RECONCILE · 12:23:39 MYT**. [Job log](https://github.com/kolihhan/gga-kaggle/actions/runs/50574765550/job/156054547632) accepted the unique #153472843 V1 at 11:17:31 MYT. Only observed native state QUEUED. No RUNNING or terminal observation before the 3,960 s read deadline. GitHub job exited 1 with read_deadline_no_resave. This is a reader timeout, not evidence of a startup failure, zero games, model quality or actual GPU consumption. The 3,600 s native session cap does not bound queue time. No submission. No resave, cancel or overlapping launch.
+- Next permitted read: today's dedicated monitor already spent on GGA-22. Use existing terminal evidence first. If still unresolved on or after 2026-12-21 MYT, at the first free scheduled slot after checking the whole repo and daily allowance, copy [the inert, tested readback template](scripts/exp-gga23-readback.yml.in) unchanged to `.github/workflows/exp-gga23-readback.yml` on this ref once. It reads only this V1 with no native write. Verify the job's native flag, not just its exit code. WAIT/UNKNOWN = preserve original, no repeat. Record terminal evidence and apply the gates below. Keep 24 offline until 23 resolves. Do not convert dashboard checks to new experiments.
+
+- [Actions 50574765550](https://github.com/kolihhan/gga-kaggle/actions/runs/50574765550) · [GGA-23 V1](https://www.kaggle.com/code/kolihhan/gga-exp23-prefetch-20261220) #153472843 accepted. Original job has now stopped polling. Do not resave.
 
 - Before save: Actions #50574765550; remaining free 1800.000 min, reset 2026-12-26T00:00:00+00:00, divisor 6, day allowance 300.000 min, 60 min cap; paid scaling off, no GPU reservation, competition kernels terminal; checked 2026-12-20T03:17:26.952598+00:00.
 
