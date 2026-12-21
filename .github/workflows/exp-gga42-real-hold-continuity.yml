@@ -1,0 +1,147 @@
+# GGA42: actual public practice control mechanism; fixed 15-second short diagnostic, never scoring.
+# Compare explicit hold continuation using skip vs wait; only continuation tool changes.
+# Require observable ArrowRight state after hold, compare explicit held-key state after continuation.
+# Stop if state representation cannot be verified; no inference from command acceptance alone.
+# Same pulse, inputs, fresh game, counterbalanced order; all games generic.
+name: GGA-42 actual public practice hold continuity
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/exp-gga42-real-hold-continuity.yml]
+permissions:
+  actions: read
+concurrency:
+  group: gga-research-single
+  cancel-in-progress: false
+jobs:
+  measure:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    steps:
+      - name: Exclude competing repository work
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            test -z "$(printf '%s\n' "$ids" | grep -v -x "$GITHUB_RUN_ID" | sed '/^$/d')"
+          done
+      - name: Verify hold continuity parser before using public harness
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/gga42/data" "$RUNNER_TEMP/gga42/config"
+          cat > "$RUNNER_TEMP/gga42/continuity.py" <<'PY'
+          import json,sys,time,dataclasses
+          from tempfile import TemporaryDirectory
+          GAMES=("asteroid_capitalist","blarglike","cavebots","off_line")
+          def public_program(obs):
+              if isinstance(obs,dict): return obs.get("program")
+              return getattr(obs,"program",None)
+          def state(program):
+              if program is None: return False
+              if isinstance(program,str):
+                  try: program=json.loads(program)
+                  except ValueError: raise ValueError("unrecognized public program text")
+              if dataclasses.is_dataclass(program): program=dataclasses.asdict(program)
+              if not isinstance(program,dict): raise ValueError("unrecognized public program shape")
+              if not program: return False
+              # Only inspect documented public key state, never raw game screen or score.
+              for k in ("keys","held_keys","active_keys"):
+                  v=program.get(k)
+                  if isinstance(v,(list,tuple)): return "ArrowRight" in v
+              for k in ("current","current_step","active_step"):
+                  if k in program: return state(program[k])
+              raise ValueError("public live held-key state not observable")
+          def arm(Game,name,continuation):
+              started=time.monotonic()
+              attempted=accepted=retained=0
+              with TemporaryDirectory() as videos:
+                  g=Game(name,video_dir=videos)
+                  try:
+                      g.initialize({"minutes":15/60})
+                      g.tools()
+                      while not g.is_terminal():
+                          if time.monotonic()-started>150: raise TimeoutError()
+                          # Start equivalent generic 1s hold. No game-specific action choices.
+                          out=g.handle_tool("hold_keys",{"keys":["ArrowRight"],"duration_ms":1000})
+                          if out.get("ok") is not True and not g.is_terminal(): raise RuntimeError("hold refused")
+                          if g.is_terminal(): break
+                          before=state(public_program(g.get_observation()))
+                          if not before: raise ValueError("public live program not observable")
+                          result=g.handle_tool(continuation,{"duration_ms":100} if continuation=="wait" else {})
+                          if g.is_terminal(): break
+                          attempted+=1
+                          accepted+=int(result.get("ok") is True)
+                          if result.get("ok") is not True: raise RuntimeError("continuation refused")
+                          after=state(public_program(g.get_observation()))
+                          # Only actual reported live key state counts as preserved.
+                          retained+=int(after)
+                          if attempted>=5:
+                              break
+                      if attempted<3: raise ValueError("insufficient live paired observations")
+                  finally:
+                      g.stop()
+              return dict(game=name,arm=continuation,attempted=attempted,accepted=accepted,continuation_signal=retained,wall_s=round(time.monotonic()-started,3))
+          if sys.argv[1]=="selftest":
+              assert state({"current":{"keys":["ArrowRight"]}})
+              assert not state({"current":{"keys":[]}})
+              assert not state(None)
+              try: state({"steps":[]})
+              except ValueError: pass
+              else: raise AssertionError("unknown should fail")
+              print("GGA42 selftest pass")
+          else:
+              from gga.game import Game
+              rows=[]
+              for i,g in enumerate(GAMES):
+                  for c in (("wait","skip") if i%2==0 else ("skip","wait")):
+                      try: row=arm(Game,g,c)
+                      except Exception as e:
+                          print("GGA42_ERROR "+json.dumps(dict(game=g,arm=c,error=type(e).__name__)),flush=True)
+                          raise SystemExit(2)
+                      rows.append(row)
+                      print("GGA42 "+json.dumps(row),flush=True)
+              pairs={g:{r["arm"]:r for r in rows if r["game"]==g} for g in GAMES}
+              # Require all arms, no refusals; direction must consistently preserve a larger active-program signal.
+              gains=[p["skip"]["continuation_signal"]/p["skip"]["attempted"]-p["wait"]["continuation_signal"]/p["wait"]["attempted"] for p in pairs.values()]
+              print("GGA42_RESULT "+json.dumps(dict(gains=gains,supported=all(x>0 for x in gains))),flush=True)
+          PY
+          python "$RUNNER_TEMP/gga42/timing.py" selftest
+      - name: Install the established local CPU practice dependencies
+        run: |
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5 playwright==1.60.0 pillow
+          python -m playwright install --with-deps chromium > "$RUNNER_TEMP/gga42/chromium.log" 2>&1 || { echo chromium_install_failed; exit 1; }
+      - name: Read official practice package into temporary runner storage
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$RUNNER_TEMP/gga42"
+          export KAGGLE_CONFIG_DIR="$root/config"
+          timeout 90s kaggle competitions download -c generalist-gaming-agent -p "$root" > "$root/read.log" 2>&1 || { echo official_package_read_failed; exit 1; }
+          python -m zipfile -e "$root/generalist-gaming-agent.zip" "$root/data" > "$root/unpack.log" 2>&1 || { echo official_package_unpack_failed; exit 1; }
+      - name: Measure paired live hold continuation without Kaggle credentials or GPU
+        env:
+          GGA_HEADLESS: '1'
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga42"
+          mapfile -t sources < <(find "$root/data" -type f -path '*/gga/game.py')
+          test "${#sources[@]}" = 1 || { echo official_practice_harness_unavailable_or_ambiguous; exit 1; }
+          hash=$(sha256sum "${sources[0]}" | cut -d' ' -f1)
+          test "$hash" = aa9cc269215df001d8c889c0b0d3f5249b01f6578c24002021697320734b1527 || { echo public_game_module_hash_mismatch; exit 1; }
+          cd "$(dirname "$(dirname "${sources[0]}")")"
+          export PYTHONPATH="$PWD"
+          rc=0
+          timeout 1230s python -u "$root/timing.py" run > "$root/probe.log" 2>&1 || rc=$?
+          grep -E '^GGA42(_ERROR|_RESULT)? \{' "$root/probe.log" || true
+          echo "practice_exit=$rc"
+          test "$rc" -eq 0
+          test "$(grep -c '^GGA42 {' "$root/probe.log")" -eq 8
+      - name: Remove all temporary files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/gga42"
