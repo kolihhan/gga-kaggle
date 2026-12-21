@@ -1,0 +1,140 @@
+name: GGA-39 native sequence semantics paired CPU test
+# Hypothesis: explicit complete-state semantics in description improve valid action sequence.
+# Same model, swapped layouts, identical tool parameters/prompt; sole variable tool description.
+# One sequence: hold ArrowRight at GREEN for 4 frames, then release all and move to BLUE for 2 frames.
+# Normalized x,y adapter and frame-only subset of actual GGA37C sequence schema (job 156410981539); no actions dispatched.
+# Pass strict valid subset schema and correct order, keys/buttons, target regions and exact frame duration.
+# Success: treatment 2/2 and greater than control. Equal 2/2 means reject incremental gain.
+# CPU time cap 210s/arm or 160 tokens; if cap hit stop. No game, credentials, GPU or competition data.
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/exp-gga39-native-sequence.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    if: github.run_number == 1 && github.run_attempt == 1
+    timeout-minutes: 30
+    steps:
+      - name: Guard whole repo active runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+      - name: Install known CPU dependencies (no Kaggle credentials)
+        run: |
+          set -eu
+          python -m pip install --quiet --disable-pip-version-check torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --quiet --disable-pip-version-check transformers==5.20.2 huggingface_hub pillow accelerate
+      - name: Pin complete public licensed model
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/gga39"
+          cd "$RUNNER_TEMP/gga39"
+          python - <<'PY'
+          from huggingface_hub import HfApi,snapshot_download
+          from pathlib import Path
+          model="Qwen/Qwen3-VL-2B-Instruct"
+          rev="89644892e4d85e24eaac8bacfd4f463576704203"
+          info=HfApi().model_info(model,revision=rev)
+          assert info.sha==rev and info.card_data.license=="apache-2.0" and not info.gated
+          names={s.rfilename for s in info.siblings}
+          assert "model.safetensors" in names and "config.json" in names and "chat_template.json" in names
+          print(f"GGA39 model={model} revision={rev} license=apache-2.0",flush=True)
+          p=snapshot_download(model,revision=rev,allow_patterns=["*.json","*.safetensors","*.jinja","*.txt","LICENSE*"],max_workers=4)
+          Path("model_path.txt").write_text(p)
+          PY
+      - name: Paired visual inference offline; strict aggregate only
+        env:
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+          OMP_NUM_THREADS: '4'
+          MKL_NUM_THREADS: '4'
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/gga39"
+          cat > probe.py <<'PY'
+          import json,re,time
+          from pathlib import Path
+          import torch
+          from PIL import Image,ImageDraw
+          from transformers import AutoProcessor,AutoModelForImageTextToText
+          torch.set_num_threads(4)
+          torch.manual_seed(20261221)
+          p=Path("model_path.txt").read_text()
+          proc=AutoProcessor.from_pretrained(p,trust_remote_code=False,local_files_only=True)
+          t=time.monotonic()
+          model=AutoModelForImageTextToText.from_pretrained(p,trust_remote_code=False,local_files_only=True,dtype=torch.float32).eval()
+          print("GGA39 load_s="+str(round(time.monotonic()-t,3)),flush=True)
+          prop={k:{"type":"integer","minimum":0,"maximum":1000} for k in ("x","y")}
+          prop.update(keys={"type":"array","items":{"type":"string"},"maxItems":8},buttons={"type":"array","items":{"enum":["left","middle","right"]},"maxItems":3},duration_frames={"type":"integer","minimum":0,"maximum":200})
+          params={"type":"object","properties":{"steps":{"type":"array","minItems":1,"maxItems":200,"items":{"type":"object","properties":prop,"additionalProperties":False}}},"required":["steps"],"additionalProperties":False}
+          descriptions={
+              "control":"Run a timed program of steps; x,y normalized integers 0..1000. Duration_frames is frame count.",
+              "explicit":"Run a timed program of steps. Each step is the COMPLETE set of keys and mouse buttons to hold; anything not listed is released. List keys or buttons again to retain them. Optional pointer x,y must be together, normalized integers 0..1000. Duration_frames is frame count."
+          }
+          def check(text,green,blue):
+              matches=re.findall(r"<tool_call>\s*(.*?)\s*</tool_call>",text,re.S)
+              if len(matches)!=1: return False,False
+              try: obj=json.loads(matches[0])
+              except (TypeError,ValueError): return False,False
+              if not isinstance(obj,dict) or set(obj)!={"name","arguments"} or obj["name"]!="sequence": return False,False
+              a=obj["arguments"]
+              if not isinstance(a,dict) or set(a)!={"steps"} or not isinstance(a["steps"],list) or len(a["steps"])!=2: return False,False
+              hits=[]
+              for i,(step,box) in enumerate(zip(a["steps"],(green,blue))):
+                  if not isinstance(step,dict) or not {"x","y","duration_frames"}<=set(step)<=set(prop): return False,False
+                  if any(type(step[k]) is not int or not 0<=step[k]<=1000 for k in ("x","y")): return False,False
+                  if type(step["duration_frames"]) is not int or not 0<=step["duration_frames"]<=200: return False,False
+                  keys=step.get("keys",[])
+                  buttons=step.get("buttons",[])
+                  if not isinstance(keys,list) or len(keys)>8 or any(not isinstance(k,str) for k in keys): return False,False
+                  if not isinstance(buttons,list) or len(buttons)>3 or any(b not in ("left","middle","right") for b in buttons): return False,False
+                  x,y=round(step["x"]*1599/1000),round(step["y"]*999/1000)
+                  hits.append(keys==(["ArrowRight"] if i==0 else []) and buttons==[] and step["duration_frames"]==(4 if i==0 else 2) and box[0]<=x<=box[2] and box[1]<=y<=box[3])
+              return True,all(hits)
+          good='<tool_call>{"name":"sequence","arguments":{"steps":[{"x":250,"y":500,"keys":["ArrowRight"],"duration_frames":4},{"x":750,"y":500,"keys":[],"duration_frames":2}]}}</tool_call>'
+          boxes=[(200,350,600,650),(1000,350,1400,650)]
+          assert check(good,*boxes)==(True,True)
+          assert check(good.replace('"keys":[]','"keys":["ArrowRight"]'),*boxes)==(True,False)
+          rows=[]
+          for idx in range(2):
+              image=Image.new("RGB",(1600,1000),"#eeeeee")
+              draw=ImageDraw.Draw(image)
+              draw.rounded_rectangle(boxes[idx],radius=22,fill="#168843")
+              draw.rounded_rectangle(boxes[1-idx],radius=22,fill="#1967d2")
+              msgs=[{"role":"user","content":[{"type":"image","image":image},{"type":"text","text":"Use exactly one sequence tool call, two steps: first move pointer to center GREEN, hold ArrowRight for 4 frames. Then release all keys and buttons and move pointer to center BLUE for 2 frames. Coordinates normalized 0..1000."}]}]
+              for arm in (("control","explicit") if idx==0 else ("explicit","control")):
+                  tools=[{"type":"function","function":{"name":"sequence","description":descriptions[arm],"parameters":params}}]
+                  base=proc.apply_chat_template(msgs,tools=tools,tokenize=False,add_generation_prompt=True)
+                  assert "<tool_call>" in base and "</tool_call>" in base and base.rstrip().endswith("<|im_start|>assistant")
+                  inputs=proc(text=[base],images=[image],return_tensors="pt",add_special_tokens=False)
+                  t=time.monotonic()
+                  with torch.inference_mode():
+                      seq=model.generate(**inputs,do_sample=False,max_new_tokens=160,max_time=210,stop_strings=["</tool_call>"],tokenizer=proc.tokenizer)
+                  elapsed=time.monotonic()-t
+                  generated=seq[0,inputs["input_ids"].shape[-1]:]
+                  valid,hit=check(proc.tokenizer.decode(generated,skip_special_tokens=False),boxes[idx],boxes[1-idx])
+                  row={"layout":idx,"arm":arm,"valid_schema":valid,"exact_sequence":hit,"tokens":int(generated.numel()),"elapsed_s":round(elapsed,3),"time_cap":elapsed>=210,"token_cap":int(generated.numel())>=160}
+                  rows.append(row)
+                  print("GGA39 "+json.dumps(row),flush=True)
+                  if row["time_cap"] or row["token_cap"]:
+                      print("GGA39 decision=stop_on_cap; partial only",flush=True)
+                      raise SystemExit(0)
+          hits={arm:sum(r["exact_sequence"] for r in rows if r["arm"]==arm) for arm in ("control","explicit")}
+          decision="scoped_semantics_signal" if hits["explicit"]==2 and hits["explicit"]>hits["control"] else "no_demonstrated_gain_or_reject"
+          print("GGA39 decision="+decision+" hits="+json.dumps(hits),flush=True)
+          print("GGA39 synthetic visual layouts only; no gameplay, GPU, native launch, or submission",flush=True)
+          PY
+          timeout 1000s python -u probe.py
+      - name: Cleanup
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/gga39"
