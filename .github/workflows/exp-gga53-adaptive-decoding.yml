@@ -1,0 +1,188 @@
+name: GGA-53 adaptive decoding exploration on held-out public levels
+# CPU only; public Apache-2.0 benchmark; no competition data or credentials in model step.
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/exp-gga53-adaptive-decoding.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  experiment:
+    runs-on: ubuntu-24.04
+    if: github.run_number == 1 && github.run_attempt == 1
+    timeout-minutes: 55
+    steps:
+      - name: Guard all repository runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+      - name: Install validated CPU inference and browser dependencies
+        run: |
+          set -eu
+          python -m pip install --quiet --disable-pip-version-check torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --quiet --disable-pip-version-check transformers==5.20.2 huggingface_hub pillow accelerate playwright==1.58.0
+          python -m playwright install chromium
+      - name: Paired adaptive decoding exploration
+        env:
+          OMP_NUM_THREADS: '4'
+          MKL_NUM_THREADS: '4'
+          HF_HUB_DISABLE_TELEMETRY: '1'
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/gga53"
+          cd "$RUNNER_TEMP/gga53"
+          cat > probe.py <<'PY'
+          import hashlib,io,json,re,time,resource,shutil,urllib.request
+          from pathlib import Path
+          import torch
+          from PIL import Image
+          from huggingface_hub import snapshot_download
+          from transformers import AutoProcessor,AutoModelForImageTextToText
+          from playwright.sync_api import sync_playwright
+          torch.set_num_threads(4)
+          torch.manual_seed(20261221)
+          repo='https://raw.githubusercontent.com/game2player/Game2Player/ea62b0db14efd2a85d30240d7b89dc36077a91fa/benchmark/playerbench/originals/105_memory-match/'
+          pins={'index.html':'9968de88a7e3e406e6f323ed6bc44f526d90ca7f','game.js':'cb389a6e5f533e3f5b932789bd4ec169f73ca3a0','game_api.js':'d611304eca79332d02ce24425f7330257d4fed25','styles.css':'12868471b151dc593666c785a2bc884b29489605'}
+          game=Path('game').resolve();game.mkdir()
+          for file,sha in pins.items():
+              with urllib.request.urlopen(repo+file,timeout=30) as response: data=response.read(1000000)
+              assert hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()==sha
+              (game/file).write_bytes(data)
+          print('GGA53 source pins verified',flush=True)
+          model_ids={'model':('game2player/Game2Player-4B','84a71e8d0d1afbf0846eba97caa7b4fb1cc6bb52'),'processor':('Qwen/Qwen3.5-4B','851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a')}
+          # Revisions and Apache-2.0 license already verified by GGA46/GGA48.
+          # One supported snapshot request per pinned repository; no redundant model_info probe.
+          # Abort on metadata/rate-limit failure rather than re-requesting or switching provider.
+          for name,(mid,rev) in model_ids.items():
+              print('GGA53 verified historical immutable pin '+name+' '+rev,flush=True)
+          def parse(raw):
+              matches=re.findall(r'<tool_call>\s*(.*?)\s*</tool_call>',raw,re.S)
+              if len(matches)!=1:return None
+              try:o=json.loads(matches[0])
+              except (ValueError,TypeError):return None
+              if not isinstance(o,dict) or set(o)!={'name','arguments'} or o['name']!='computer_use':return None
+              a=o['arguments']
+              if not isinstance(a,dict) or not {'action','coordinate'}<=set(a)<={'action','coordinate','reasoning'} or a['action']!='left_click':return None
+              p=a['coordinate']
+              if not isinstance(p,list) or len(p)!=2 or any(type(v) is not int or not 0<=v<=1000 for v in p):return None
+              return p
+          assert parse('<tool_call>{"name":"computer_use","arguments":{"action":"left_click","coordinate":[500,500]}}</tool_call>')==[500,500]
+          assert parse('<tool_call>{"name":"computer_use","arguments":{"action":"left_click","coordinate":[1001,0]}}</tool_call>') is None
+          def author_parse(raw):
+              matches=re.findall(r'<tool_call>\s*(.*?)\s*</tool_call>',raw,re.S)
+              if len(matches)!=1:return None
+              try:o=json.loads(matches[0])
+              except (ValueError,TypeError):return None
+              if not isinstance(o,dict) or set(o)!={'name','arguments'} or o['name']!='computer_use':return None
+              a=o['arguments']
+              if not isinstance(a,dict) or not {'action','coordinate'}<=set(a)<={'action','coordinate','button','note'} or a['action']!='click' or a.get('button','left')!='left':return None
+              if 'note' in a and not isinstance(a['note'],str):return None
+              p=a['coordinate']
+              if not isinstance(p,list) or len(p)!=2 or any(type(v) not in (int,float) or not 0<=v<=1000 for v in p):return None
+              return p
+          assert author_parse('<tool_call>{"name":"computer_use","arguments":{"action":"click","coordinate":[500.5,500],"button":"left","note":"target"}}</tool_call>')==[500.5,500]
+          assert author_parse('<tool_call>{"name":"computer_use","arguments":{"action":"click","coordinate":[1001,0]}}</tool_call>') is None
+          assert author_parse('<tool_call>{"name":"computer_use","arguments":{"action":"click","coordinate":[500,500],"button":"right"}}</tool_call>') is None
+          def diag(raw):
+              matches=re.findall(r'<tool_call>\s*(.*?)\s*</tool_call>',raw,re.S)
+              d={'wrappers':len(matches),'control_valid':parse(raw) is not None,'author_valid':author_parse(raw) is not None}
+              if len(matches)==1:
+                  try:o=json.loads(matches[0])
+                  except (ValueError,TypeError):return d
+                  if isinstance(o,dict):
+                      a=o.get('arguments')
+                      d['tool_matches']=o.get('name')=='computer_use'
+                      if isinstance(a,dict):
+                          d['argument_fields']=sorted(set(a)&{'action','coordinate','button','note','reasoning','duration','keys','key','actions'})
+                          d['action']=a.get('action') if a.get('action') in ['click','left_click','click_hold','wait','mouse_move','press_key','scroll'] else 'other'
+                          p=a.get('coordinate')
+                          d['coordinates']=p if isinstance(p,list) and len(p)==2 and all(type(x) in (int,float) and 0<=x<=1000 for x in p) else None
+              return d
+          # Browser fixture: validate public visible score works, never reveal hidden board contents to inference.
+          def score(page):
+              parsed=re.fullmatch(r'\s*(\d+)\s*/\s*(\d+)\s*',page.locator('#pairs-value').inner_text())
+              assert parsed
+              return [int(parsed[1]),int(parsed[2]),int(page.locator('#moves-value').inner_text()),int(page.locator('#misses-value').inner_text())]
+          def opened(browser,level):
+              context=browser.new_context(viewport={'width':1280,'height':720},offline=True)
+              page=context.new_page()
+              # File only; deny network and don't expose executable page state to model.
+              page.route('**/*',lambda route: route.continue_() if route.request.url.startswith('file:') else route.abort())
+              page.goto((game/'index.html').as_uri()+'?level='+str(level))
+              page.locator('#app[data-ready="true"]').wait_for(timeout=10000)
+              assert score(page)[0]==0 and score(page)[1]>0
+              return context,page
+          with sync_playwright() as p:
+              browser=p.chromium.launch(headless=True)
+              for level in (5,6):
+                  context,page=opened(browser,level);context.close()
+              browser.close()
+          assert shutil.disk_usage('.').free>=12*1024**3
+          mid,rev=model_ids['processor']
+          proc=AutoProcessor.from_pretrained(snapshot_download(mid,revision=rev,allow_patterns=['*.json','*.jinja','*.txt','LICENSE*'],ignore_patterns=['model.safetensors.index.json']),trust_remote_code=False,local_files_only=True)
+          mid,rev=model_ids['model']
+          model=AutoModelForImageTextToText.from_pretrained(snapshot_download(mid,revision=rev,allow_patterns=['*.json','*.safetensors','*.jinja','*.txt','LICENSE*']),trust_remote_code=False,local_files_only=True,dtype=torch.bfloat16,low_cpu_mem_usage=True).eval()
+          SYS='Play the game based solely on the displayed screenshots and public rules. Reveal two cards at a time; matching symbols stay face up and count as a pair. If mismatched, click either revealed card to hide both. Find every pair. Do not restart or change level. Return exactly one computer_use tool call inside <tool_call> tags as JSON: {"name":"computer_use","arguments":{"action":"left_click","coordinate":[x,y]}}. Coordinates are integers normalized to 0..1000 across the entire screenshot. '
+          AUTHOR=SYS.replace('left_click','click').replace('Coordinates are integers','Coordinates are finite numbers').strip()+' Optional button=left and short note are allowed. Omit duration.'
+          rows=[]
+          started=time.monotonic()
+          with sync_playwright() as p:
+              browser=p.chromium.launch(headless=True)
+              for level in (5,6):
+                  for arm in (('control','sampling') if level==5 else ('sampling','control')):
+                      context,page=opened(browser,level);hist=[];failed={};unchanged=flags=repeated=0;valid=bad=steps=0;elapsed_total=0
+                      for step in range(8):
+                          if time.monotonic()-started>43*60:raise RuntimeError('overall inference cap; incomplete paired outcome')
+                          if score(page)[0]==score(page)[1]:break
+                          img=Image.open(io.BytesIO(page.screenshot())).convert('RGB').resize((640,360))
+                          content=[];images=[]
+                          if arm in ('control','sampling'):
+                              for old_img,old_action in hist[-2:]:
+                                  content.extend([{'type':'text','text':'Previous screen:'},{'type':'image','image':old_img},{'type':'text','text':'Last action: '+json.dumps(old_action)}]);images.append(old_img)
+                          state=hashlib.sha256(img.tobytes()).hexdigest()
+                          explore=arm=='sampling' and bool(failed.get(state))
+                          if explore:
+                              flags+=1
+                              torch.manual_seed(20261222+level*100+step)
+                          content.extend([{'type':'text','text':'Current screen:'},{'type':'image','image':img},{'type':'text','text':'Choose the next action.'}]);images.append(img)
+                          msgs=[{'role':'system','content':[{'type':'text','text':AUTHOR}]},{'role':'user','content':content}]
+                          prompt=proc.apply_chat_template(msgs,tokenize=False,add_generation_prompt=True,enable_thinking=False)
+                          inputs=proc(text=[prompt],images=images,return_tensors='pt',add_special_tokens=False)
+                          t=time.monotonic()
+                          with torch.inference_mode(): seq=model.generate(**inputs,do_sample=explore,**({'temperature':0.7,'top_p':0.9} if explore else {}),max_new_tokens=96,max_time=90,stop_strings=['</tool_call>'],tokenizer=proc.tokenizer)
+                          elapsed=time.monotonic()-t;elapsed_total+=elapsed
+                          tokens=seq[0,inputs['input_ids'].shape[-1]:]
+                          raw=proc.tokenizer.decode(tokens,skip_special_tokens=False)
+                          action=author_parse(raw)
+                          print('GGA53 diagnostic '+json.dumps(dict(level=level,arm=arm,step=step+1,**diag(raw))),flush=True)
+                          steps+=1
+                          if action is not None:
+                              valid+=1;bad=0;page.mouse.click(round(action[0]*1279/1000),round(action[1]*719/1000));page.wait_for_timeout(150)
+                          else:bad+=1
+                          after=Image.open(io.BytesIO(page.screenshot())).convert('RGB').resize((640,360))
+                          if action is not None:
+                              if any(abs(action[0]-old[0])<=10 and abs(action[1]-old[1])<=10 for old in failed.get(state,[])): repeated+=1
+                              if hashlib.sha256(after.tobytes()).hexdigest()==state:
+                                  unchanged+=1;failed.setdefault(state,[]).append(action)
+                          hist.append((img,action))
+                          print('GGA53 step '+json.dumps(dict(level=level,arm=arm,step=step+1,action_valid=action is not None,visible_pairs=score(page)[0],elapsed_s=round(elapsed,3),tokens=int(tokens.numel()))),flush=True)
+                          if bad>=3 or elapsed>=90:break
+                      a,b,moves,misses=score(page)
+                      row=dict(level=level,arm=arm,pairs=a,total=b,turns=moves,misses=misses,unchanged=unchanged,sampling_exposures=flags,repeated_failed=repeated,valid=valid,steps=steps,wall_s=round(elapsed_total,3),peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+                      rows.append(row);print('GGA53 result '+json.dumps(row),flush=True);context.close()
+              browser.close()
+          assert len(rows)==4
+          a={r['level']:r for r in rows if r['arm']=='control'};b={r['level']:r for r in rows if r['arm']=='sampling'}
+          delta=[(b[i]['pairs']-a[i]['pairs'])/a[i]['total'] for i in (5,6)]
+          win=sum(r['sampling_exposures'] for r in b.values())>0 and all(b[i]['pairs']>=a[i]['pairs'] and b[i]['valid']>=a[i]['valid'] for i in (5,6)) and sum(delta)>0 and sum(b[i]['pairs']-a[i]['pairs'] for i in (5,6))>=1 and sum(r['repeated_failed'] for r in b.values())<sum(r['repeated_failed'] for r in a.values())
+          print('GGA53 paired '+json.dumps(dict(mean_fraction_delta=sum(delta)/2,per_level_delta=delta,control_valid=sum(r['valid'] for r in a.values()),sampling_valid=sum(r['valid'] for r in b.values()),repeated_control=sum(r['repeated_failed'] for r in a.values()),repeated_sampling=sum(r['repeated_failed'] for r in b.values()),flags=sum(r['sampling_exposures'] for r in b.values()),decision='sampling_signal_only' if win else 'no_advance')),flush=True)
+          PY
+          python -m py_compile probe.py
+          python -u probe.py
