@@ -1,0 +1,163 @@
+name: GGA-44 resolve held-input public observation contract
+# One distinct diagnostic: prove public active-held-key field on initial observation before any actions.
+# Conditional actual 4-game paired hold/skip vs hold/wait, 3 live pairs/arm, identical 15s clock.
+# Every arm must have valid state+accepted actions and skip preserve strictly more in all 4 games.
+# If public field absent, stop before policy replay; no hidden fields, no gameplay score or GPU.
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/exp-gga44-public-program-contract.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    if: github.run_number == 1 && github.run_attempt == 1
+    timeout-minutes: 20
+    steps:
+      - name: Guard parallel runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+      - name: Install trusted pinned client and public harness dependencies
+        run: |
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5 playwright==1.60.0 pillow
+          python -m playwright install --with-deps chromium > "$RUNNER_TEMP/gga44-chromium.log" 2>&1 || { echo chromium_install_failed; tail -n 18 "$RUNNER_TEMP/gga44-chromium.log"; exit 1; }
+      - name: Download pinned public harness archive (read-only)
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          mkdir -p "$RUNNER_TEMP/gga44"
+          timeout 90s kaggle competitions download -c generalist-gaming-agent -p "$RUNNER_TEMP/gga44" > "$RUNNER_TEMP/gga44/read.log" 2>&1 || { echo public_bundle_read_failed; exit 1; }
+          python -m zipfile -e "$RUNNER_TEMP/gga44/generalist-gaming-agent.zip" "$RUNNER_TEMP/gga44/data" > "$RUNNER_TEMP/gga44/unpack.log" 2>&1 || { echo unpack_failed; exit 1; }
+      - name: Qualify actual public observation state and hold action continuity
+        run: |
+          set -eu
+          root="$RUNNER_TEMP/gga44"
+          mapfile -t sources < <(find "$root/data" -type f -path '*/gga/game.py')
+          test "${#sources[@]}" = 1
+          test "$(sha256sum "${sources[0]}" | cut -d' ' -f1)" = aa9cc269215df001d8c889c0b0d3f5249b01f6578c24002021697320734b1527
+          cat > "$root/probe.py" <<'PY'
+          import ast,inspect,json,time,contextlib,traceback,dataclasses,textwrap
+          from tempfile import TemporaryDirectory
+          from gga.game import Game
+          # Source contract: inspect only declared public return interface; no game data.
+          method=ast.parse(textwrap.dedent(inspect.getsource(Game.get_observation)))
+          returns=[ast.dump(n.value,include_attributes=False)[:220] for n in ast.walk(method) if isinstance(n,ast.Return)]
+          print("GGA44_SOURCE "+json.dumps({"return_expr_shapes":returns,"annotation":str(inspect.signature(Game.get_observation).return_annotation)}),flush=True)
+          def public_tree(o,depth=0):
+              if depth>7:return None
+              if dataclasses.is_dataclass(o): return {f.name:public_tree(getattr(o,f.name),depth+1) for f in dataclasses.fields(o) if f.name not in ("image","screenshot","pixels","data","bytes")}
+              if isinstance(o,dict): return {str(k):public_tree(v,depth+1) for k,v in o.items() if isinstance(k,str) and k not in ("image","screenshot","pixels","data","bytes")}
+              if isinstance(o,(list,tuple)):return [public_tree(x,depth+1) for x in o[:20]]
+              if isinstance(o,str):
+                  if len(o)<200000:
+                      try:return public_tree(json.loads(o),depth+1)
+                      except (ValueError,TypeError):pass
+                  return None
+              if hasattr(o,"model_dump"): return public_tree(o.model_dump(),depth+1)
+              return None
+          def find_program(o,path=()):
+              if isinstance(o,dict):
+                  for k,v in o.items():
+                      if k=="program": yield path+(k,),v
+                      elif isinstance(v,(dict,list)): yield from find_program(v,path+(k,))
+              if isinstance(o,list):
+                  for i,v in enumerate(o): yield from find_program(v,path+(str(i),))
+          def shape(o,d=0):
+              if d>3:return "..."
+              if isinstance(o,dict):return {k:shape(v,d+1) for k,v in o.items() if k in ("program","keys","held_keys","active_keys","pressed_keys","current","current_step","active_step","steps","remaining_frames","frames_remaining","type","text","content","state","observation")}
+              if isinstance(o,list):return {"list_length":len(o),"first":shape(o[0],d+1) if o else None}
+              return type(o).__name__
+          # We need exact key identities, not a generic tree. Preserve only allowlisted public state.
+          def state(o,depth=0):
+              if depth>8:return None
+              if dataclasses.is_dataclass(o):return state({f.name:getattr(o,f.name) for f in dataclasses.fields(o) if f.name!="image"},depth+1)
+              if isinstance(o,str):
+                  if len(o)>200000:return None
+                  try:return state(json.loads(o),depth+1)
+                  except (TypeError,ValueError):return None
+              if isinstance(o,(tuple,list)):
+                  vals=[state(v,depth+1) for v in o[:20]]
+                  good=[v for v in vals if v is not None]
+                  return good[0] if len(good)==1 else None
+              if hasattr(o,"model_dump"):return state(o.model_dump(),depth+1)
+              if not isinstance(o,dict):return None
+              # Only explicitly documented current-held states, no future program steps.
+              for k in ("held_keys","active_keys","pressed_keys"):
+                  v=o.get(k)
+                  if isinstance(v,(tuple,list)) and all(isinstance(x,str) for x in v): return "ArrowRight" in v
+              for k in ("program","current","current_step","active_step"):
+                  if k in o:
+                      v=o[k]
+                      if v is None and k=="program": continue
+                      if isinstance(v,dict) and k in ("current","current_step","active_step") and isinstance(v.get("keys"),list): return "ArrowRight" in v["keys"]
+                      a=state(v,depth+1)
+                      if a is not None:return a
+              for k in ("state","observation","content","text"):
+                  if k in o:
+                      a=state(o[k],depth+1)
+                      if a is not None:return a
+              if hasattr(o,"model_dump"):return state(o.model_dump(),depth+1)
+              return None
+          games=("asteroid_capitalist","blarglike","cavebots","off_line")
+          rows=[]
+          def arm(game_name,kind):
+              with TemporaryDirectory() as videos, open("/dev/null","w") as sink:
+                  g=Game(game_name,video_dir=videos)
+                  try:
+                      with contextlib.redirect_stdout(sink),contextlib.redirect_stderr(sink):
+                          g.initialize({"minutes":15/60})
+                          g.tools()
+                          initial=g.get_observation()
+                      # Do not continue unless the public state is accessible BEFORE an experimental hold.
+                      before0=state(initial)
+                      print("GGA44_INTERFACE "+json.dumps(dict(game=game_name,arm=kind,observable=before0 is not None,obs_type=type(initial).__name__,shape=shape(public_tree(initial)))),flush=True)
+                      if before0 is None:raise RuntimeError("missing_public_hold_state")
+                      attempted=retained=0
+                      for _ in range(3):
+                          if g.is_terminal():raise RuntimeError("terminal_before_pair")
+                          with contextlib.redirect_stdout(sink),contextlib.redirect_stderr(sink):
+                              out=g.handle_tool("hold_keys",{"keys":["ArrowRight"],"duration_ms":1000})
+                              before=state(g.get_observation())
+                          if out.get("ok") is not True or before is not True:raise RuntimeError("hold_state_not_established")
+                          with contextlib.redirect_stdout(sink),contextlib.redirect_stderr(sink):
+                              out=g.handle_tool(kind,{"duration_ms":100} if kind=="wait" else {})
+                              after=state(g.get_observation())
+                          if out.get("ok") is not True or after is None:raise RuntimeError("continuation_state_unverified")
+                          attempted+=1
+                          retained+=int(after)
+                      return dict(game=game_name,arm=kind,attempted=attempted,retained=retained)
+                  finally:
+                      with contextlib.redirect_stdout(sink),contextlib.redirect_stderr(sink):g.stop()
+          for i,name in enumerate(games):
+              for kind in (("wait","skip") if i%2==0 else ("skip","wait")):
+                  try:row=arm(name,kind)
+                  except Exception as e:
+                      print("GGA44_STOP "+json.dumps(dict(game=name,arm=kind,error=type(e).__name__,reason=str(e) if str(e) in ("missing_public_hold_state","terminal_before_pair","hold_state_not_established","continuation_state_unverified") else "unlocalized")),flush=True)
+                      raise SystemExit(2)
+                  rows.append(row)
+                  print("GGA44_ARM "+json.dumps(row),flush=True)
+          pair={g:{r["arm"]:r for r in rows if r["game"]==g} for g in games}
+          gain={g:p["skip"]["retained"]-p["wait"]["retained"] for g,p in pair.items()}
+          print("GGA44_RESULT "+json.dumps(dict(gain=gain,supported=all(x>0 for x in gain.values()))),flush=True)
+          PY
+          cd "$(dirname "$(dirname "${sources[0]}")")"
+          export PYTHONPATH="$PWD" GGA_HEADLESS=1
+          rc=0
+          timeout 1050s python -u "$root/probe.py" > "$root/probe.log" 2>&1 || rc=$?
+          grep -E '^GGA44_(SOURCE|INTERFACE|STOP|ARM|RESULT) ' "$root/probe.log" || true
+          echo "probe_exit=$rc"
+          test "$rc" -eq 0
+      - name: Clean private scratch
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/gga44"
