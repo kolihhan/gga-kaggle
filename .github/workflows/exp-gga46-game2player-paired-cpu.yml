@@ -1,0 +1,144 @@
+name: GGA-46 Game2Player paired public visual action probe
+# CPU only. Independent neutral maze observations; no Kaggle or competition data.
+# No score or gameplay claim. Strict paired checkpoint comparison, preregistered STATUS.
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/exp-gga46-game2player-paired-cpu.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  experiment:
+    runs-on: ubuntu-24.04
+    if: github.run_number == 1 && github.run_attempt == 1
+    timeout-minutes: 40
+    steps:
+      - name: Guard all repository runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+      - name: Install existing validated CPU dependency versions
+        run: |
+          set -eu
+          python -m pip install --quiet --disable-pip-version-check torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --quiet --disable-pip-version-check transformers==5.20.2 huggingface_hub pillow accelerate
+      - name: Actual paired offline model inference on neutral authored observations
+        env:
+          OMP_NUM_THREADS: '4'
+          MKL_NUM_THREADS: '4'
+          HF_HUB_DISABLE_TELEMETRY: '1'
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/gga46"
+          cd "$RUNNER_TEMP/gga46"
+          cat > probe.py <<'PY'
+          import gc,json,re,time,resource,shutil,tempfile
+          from pathlib import Path
+          import torch
+          from PIL import Image,ImageDraw
+          from huggingface_hub import HfApi,snapshot_download,hf_hub_download
+          from transformers import AutoProcessor,AutoModelForImageTextToText
+          torch.set_num_threads(4)
+          torch.manual_seed(20261221)
+          MODEL_IDS={"control":"Qwen/Qwen3.5-4B","treatment":"game2player/Game2Player-4B"}
+          revisions={}
+          configs={}
+          api=HfApi()
+          for arm,model_id in MODEL_IDS.items():
+              info=api.model_info(model_id)
+              assert re.fullmatch(r"[0-9a-f]{40}",info.sha) and not info.gated
+              assert info.card_data.license=="apache-2.0"
+              assert any(s.rfilename.endswith(".safetensors") for s in info.siblings)
+              revisions[arm]=info.sha
+              cfg_path=hf_hub_download(model_id,"config.json",revision=info.sha)
+              configs[arm]=json.loads(Path(cfg_path).read_text())
+              print("GGA46 pin "+json.dumps({"arm":arm,"model":model_id,"revision":info.sha,"license":"apache-2.0"}),flush=True)
+          # Compare inference-critical architecture, not training-only auxiliary MTP layers.
+          for k in ("model_type","image_token_id","video_token_id","vision_start_token_id","vision_end_token_id"):
+              assert configs["control"].get(k)==configs["treatment"].get(k),(k,"incompatible")
+          assert configs["control"]["model_type"]=="qwen3_5"
+          for section,keys in (("text_config",("hidden_size","num_hidden_layers","num_attention_heads","num_key_value_heads","vocab_size","layer_types")),("vision_config",("depth","hidden_size","out_hidden_size","patch_size","spatial_merge_size"))):
+              for k in keys:
+                  assert configs["control"][section].get(k)==configs["treatment"][section].get(k),(section,k,"incompatible")
+          print("GGA46 common inference-critical config passed",flush=True)
+          parent_path=snapshot_download(MODEL_IDS["control"],revision=revisions["control"],allow_patterns=["*.json","*.jinja","*.txt","LICENSE*"],ignore_patterns=["model.safetensors.index.json"])
+          proc=AutoProcessor.from_pretrained(parent_path,trust_remote_code=False,local_files_only=True)
+          # Four direction-balanced, generated screens. No competition assets.
+          # Tile grid is 5x5. Red square player, green square destination,
+          # gray walls and white floor. Open corridor has one unique first move.
+          dirs=[("ArrowRight",(1,0)),("ArrowDown",(0,1)),("ArrowLeft",(-1,0)),("ArrowUp",(0,-1))]
+          samples=[]
+          for i,(key,(dx,dy)) in enumerate(dirs):
+              img=Image.new("RGB",(320,320),(31,31,31)); dr=ImageDraw.Draw(img)
+              start=(2,2); mid=(2+dx,2+dy); goal=(2+2*dx,2+2*dy)
+              for y in range(5):
+                  for x in range(5):
+                      color=(130,130,130)
+                      if (x,y)==mid: color=(245,245,245)
+                      if (x,y)==start: color=(220,20,20)
+                      if (x,y)==goal: color=(20,170,20)
+                      dr.rectangle((x*64+2,y*64+2,(x+1)*64-3,(y+1)*64-3),fill=color)
+              samples.append((i,key,img))
+          SYS="""Choose the next action from the game screenshot.
+          Rules: A red square is the player and a green square is the exit. White cells are walkable; gray cells are walls. Move one grid cell toward the exit without crossing walls.
+          Controls: ArrowUp, ArrowDown, ArrowLeft, ArrowRight.
+          Return exactly one computer_use tool call inside <tool_call> tags as JSON with name computer_use and arguments containing action press_key, key, and optional short reasoning. Do not output a second action."""
+          def parse(raw):
+              matches=re.findall(r"<tool_call>\s*(.*?)\s*</tool_call>",raw,re.S)
+              if len(matches)!=1: return None
+              try: obj=json.loads(matches[0])
+              except (TypeError,ValueError): return None
+              if not isinstance(obj,dict) or set(obj)!={"name","arguments"} or obj["name"]!="computer_use": return None
+              a=obj["arguments"]
+              if not isinstance(a,dict) or not {"action","key"}<=set(a)<={"action","key","reasoning"} or a["action"]!="press_key": return None
+              if "reasoning" in a and not isinstance(a["reasoning"],str): return None
+              return a["key"] if a["key"] in [d[0] for d in dirs] else None
+          assert parse('<tool_call>{"name":"computer_use","arguments":{"action":"press_key","key":"ArrowLeft"}}</tool_call>')=="ArrowLeft"
+          assert parse('<tool_call>{"name":"computer_use","arguments":{"action":"press_key","key":"Esc"}}</tool_call>') is None
+          rows=[]
+          for arm in ("control","treatment"):
+              # Separate cache is temporary and deleted after each model.
+              assert shutil.disk_usage(".").free>=12*1024**3,"insufficient disk for one model"
+              with tempfile.TemporaryDirectory(dir=".") as cache:
+                  t=time.monotonic()
+                  local=snapshot_download(MODEL_IDS[arm],revision=revisions[arm],cache_dir=cache,allow_patterns=["*.json","*.safetensors","*.jinja","*.txt","LICENSE*"],max_workers=4)
+                  print("GGA46 download "+arm+" seconds="+str(round(time.monotonic()-t,3)),flush=True)
+                  t=time.monotonic()
+                  model=AutoModelForImageTextToText.from_pretrained(local,trust_remote_code=False,local_files_only=True,dtype=torch.bfloat16,low_cpu_mem_usage=True).eval()
+                  print("GGA46 load "+arm+" seconds="+str(round(time.monotonic()-t,3)),flush=True)
+                  for i,target,img in samples:
+                      msgs=[{"role":"system","content":[{"type":"text","text":SYS}]},{"role":"user","content":[{"type":"text","text":"Current game screen:"},{"type":"image","image":img},{"type":"text","text":"Return the next action."}]}]
+                      prompt=proc.apply_chat_template(msgs,tokenize=False,add_generation_prompt=True,enable_thinking=False)
+                      inputs=proc(text=[prompt],images=[img],return_tensors="pt",add_special_tokens=False)
+                      t=time.monotonic()
+                      with torch.inference_mode():
+                          seq=model.generate(**inputs,do_sample=False,max_new_tokens=96,max_time=120,stop_strings=["</tool_call>"],tokenizer=proc.tokenizer)
+                      elapsed=time.monotonic()-t
+                      tokens=seq[0,inputs["input_ids"].shape[-1]:]
+                      raw=proc.tokenizer.decode(tokens,skip_special_tokens=False)
+                      key=parse(raw)
+                      row={"arm":arm,"sample":i,"expected":target,"action":key,"valid":key is not None,"correct":key==target,"tokens":int(tokens.numel()),"wall_s":round(elapsed,3),"peak_rss_kib":resource.getrusage(resource.RUSAGE_SELF).ru_maxrss}
+                      print("GGA46 row "+json.dumps(row),flush=True)
+                      rows.append(row)
+                      if elapsed>=120 or (tokens.numel()>=96 and key is None):
+                          print("GGA46 decision=stop_on_cap_partial_only",flush=True)
+                          raise SystemExit(0)
+                  del model,inputs,seq,tokens
+                  gc.collect()
+          assert len(rows)==8
+          a={r["sample"]:r for r in rows if r["arm"]=="control"}
+          b={r["sample"]:r for r in rows if r["arm"]=="treatment"}
+          rescues=sum(not a[i]["correct"] and b[i]["correct"] for i in a)
+          regressions=sum(a[i]["correct"] and not b[i]["correct"] for i in a)
+          wins=sum(r["correct"] for r in b.values())
+          print("GGA46 paired "+json.dumps({"control_hits":sum(r["correct"] for r in a.values()),"treatment_hits":wins,"rescues":rescues,"regressions":regressions,"decision":"advance_to_independent_larger_proxy" if wins==4 and rescues>regressions else "no_increment_or_reject"}),flush=True)
+          PY
+          python -m py_compile probe.py
+          python -u probe.py
