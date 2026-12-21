@@ -1,0 +1,107 @@
+name: GGA-41 trusted native budget and working inventory
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/exp-gga41-native-budget.yml]
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: gga-research-single
+  cancel-in-progress: false
+jobs:
+  practice:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Fail closed if other repository Actions are active
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do
+              if [ "$id" != "$GITHUB_RUN_ID" ]; then echo "another_active_run=$id"; exit 1; fi
+            done
+          done
+      - name: Read free quota and native inventory (no save)
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          export KAGGLE_CONFIG_DIR="$RUNNER_TEMP/gga41-query"
+          mkdir -m 700 "$KAGGLE_CONFIG_DIR"
+          test -n "$KAGGLE_API_TOKEN"
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+          python - <<'PY'
+          import csv, re, json, subprocess
+          from datetime import timedelta
+          from kaggle import api
+          COMPETITION="generalist-gaming-agent"
+          def readkl(*args):
+              r=subprocess.run(["kaggle",*args],capture_output=True,text=True,timeout=24,check=False)
+              if r.returncode:
+                  raise RuntimeError("preflight cli query failed")
+              return r.stdout.strip()
+          
+          # Same-competition and quota read-only census.
+          terminal=r'\b(complete|completed|succeeded|success|error|failed|cancelled|canceled)\b'
+          refs=set()
+          tokens=set()
+          page=None
+          for _ in range(12):
+              rs=api.kernels_list_with_response(mine=True,competition=COMPETITION,page_token=page,page_size=50)
+              assert rs is not None
+              for kn in rs.kernels or []:
+                  raw=json.loads(kn.to_json())
+                  ref=str(raw.get('ref') or getattr(kn,'ref','') or '').strip().lower()
+                  ref=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',ref).strip('/')
+                  if not ref:
+                      ref=str(raw.get('authorSlug') or raw.get('userName') or '').lower()+'/'+str(raw.get('slug') or raw.get('kernelSlug') or '').lower()
+                  assert re.fullmatch(r'kolihhan/[a-z0-9_.-]+',ref) and '..' not in ref
+                  refs.add(ref)
+              page=rs.next_page_token
+              if not page: break
+              assert page not in tokens
+              tokens.add(page)
+          else: raise RuntimeError('owned_catalog_pagination_unresolved')
+          assert refs
+          from concurrent.futures import ThreadPoolExecutor
+          def is_terminal(ref):
+              return bool(re.search(terminal,readkl("kernels","status",ref),re.I))
+          with ThreadPoolExecutor(max_workers=3) as pool:
+              states=list(pool.map(is_terminal,sorted(refs)))
+              print('all_catalog_terminal='+str(all(states)),flush=True)
+          print("gga_owned_count="+str(len(refs))+" terminal_count="+str(sum(states)),flush=True)
+          import io, math
+          from datetime import datetime,timezone
+          now=datetime.now(timezone.utc)
+          def parse(d):
+              t=datetime.fromisoformat(d.replace("Z","+00:00"))
+              return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+          ledger=list(csv.DictReader(io.StringIO(readkl("competitions","submissions",COMPETITION,"-v","-q"))))
+          mytz=timezone(timedelta(hours=8))
+          assert ledger and all(x.get("date") and x.get("ref") for x in ledger)
+          print("official_day_myt_ids="+json.dumps([x["ref"] for x in ledger if parse(x["date"]).astimezone(mytz).date()==now.astimezone(mytz).date()]),flush=True)
+          prior=[x for x in ledger if x["ref"]=="59900039"]
+          assert len(prior)==1
+          print("official_original_59900039_status="+str(prior[0].get("status"))+" public="+str(prior[0].get("publicScore")),flush=True)
+          quotas=json.loads(readkl("quota","--format","json"))
+          g=[x for x in quotas if x.get("resource")=="GPU"]
+          assert len(g)==1 and g[0].get("refreshAt"),"gpu_reset_unknown"
+          reset=parse(g[0]["refreshAt"])
+          assert reset>now
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False
+          assert q.total_time_allowed is not None and q.time_used is not None
+          assert q.time_reserved is not None
+          print('reserved_min='+str(q.time_reserved.total_seconds()/60),flush=True)
+          balance=q.total_time_allowed-q.time_used
+          days=max(1,math.ceil((reset-now).total_seconds()/86400))
+          allowance=(balance.total_seconds()/60)/days
+          print("gga_gpu_budget="+json.dumps(dict(checked=now.isoformat(),refresh=reset.isoformat(),remaining_min=round(balance.total_seconds()/60,3),date_divisor=days,day_limit_min=round(allowance,3),paid_scaling=False,cap_min=60)),flush=True)
+          print('read_only_no_save=true',flush=True)
+          PY
