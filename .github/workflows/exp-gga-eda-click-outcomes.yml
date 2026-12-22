@@ -1,0 +1,231 @@
+name: GGA EDA click outcomes on fixed public CPU decisions
+# CPU only; public Apache-2.0 benchmark; no competition data or credentials in model step.
+# H: aim errors dominate unchanged valid decisions vs face-up repeats or reset mistakes.
+# E: replay all GGA51/52/53 paired arms under the original viewport on pinned public fixtures.
+# Evidence: visible board delta, hit test, unchanged phase, distance to displayed cells,
+# and opportunity count. Match every displayed pair count and terminal totals before use.
+# Decision: prioritize grounding only if over half of valid unchanged events miss a cell.
+# Stop on divergence. Descriptive diagnostic only. No new model evaluation or official score.
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/exp-gga-eda-click-outcomes.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  experiment:
+    runs-on: ubuntu-24.04
+    if: github.run_number == 1 && github.run_attempt == 1
+    timeout-minutes: 8
+    steps:
+      - name: Guard all repository runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+      - name: Test visible-state accounting and replay original decisions only
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/eda_clicks"
+          cd "$RUNNER_TEMP/eda_clicks"
+          # Public CPU traces from Actions 50869551612, 50881491097 and 50893079403.
+          # No inference, Kaggle, private game assets or game-specific solver.
+          cat > traces.json <<'JSON'
+          [{"level":1,"arm":"control","actions":[[429.7,451.1],[727.8,462.5],[727.8,464.8],[727.8,464.8],[727.8,464.8],[727.8,464.8],[727.8,464.8],[727.8,464.8]],"pairs_after":[0,0,0,0,0,0,0,0],"final":[0,3,0,0]},{"level":1,"arm":"history","actions":[[429.7,451.1],[629.7,451.1],[629.7,451.1],[424.5,451.1],[629.7,451.1],[629.7,451.1],[462.5,451.1],[462.5,451.1]],"pairs_after":[0,0,0,0,0,0,0,0],"final":[0,3,2,2]},{"level":2,"arm":"history","actions":[[429.2,465.2],[573.6,465.2],[573.6,465.2],[573.6,465.2],[700,465.2],[573.6,465.2],[573.6,465.2],[682.5,465.2]],"pairs_after":[0,0,0,0,0,0,0,0],"final":[0,4,3,3]},{"level":2,"arm":"control","actions":[[429.2,465.2],[573.6,470.8],[727.8,470.8],[728.3,497.4],[728.3,497.4],[728.3,497.4],[728.3,497.4],[728.3,497.4]],"pairs_after":[0,0,0,0,0,0,0,0],"final":[0,4,1,1]},{"level":3,"arm":"control","actions":[[500,497.4],[727.8,497.4],[727.8,270.8],[727.8,270.8],[727.8,270.8],[639.3,561.5],[727.8,561.5],[727.8,561.5]],"pairs_after":[0,0,0,0,0,0,0,0],"final":[0,6,2,2]},{"level":3,"arm":"feedback","actions":[[500,497.4],[500,497.4],[500,497.4],[500,497.4],[500,497.4],[500,497.4],[500,497.4],[500,497.4]],"pairs_after":[0,0,0,0,0,0,0,0],"final":[0,6,0,0]},{"level":4,"arm":"feedback","actions":[[429.7,344.4],[500,344.4],[500,344.4],[500,344.4],[500,344.4],[500,344.4],[500,344.4],[500,344.4]],"pairs_after":[0,0,0,0,0,0,0,0],"final":[0,8,0,0]},{"level":4,"arm":"control","actions":[[429.7,344.4],[500,344.4],[500,344.4],[500,344.4],[500,344.4],[500,344.4],[500,344.4],[500,344.4]],"pairs_after":[0,0,0,0,0,0,0,0],"final":[0,8,0,0]},{"level":5,"arm":"control","actions":[[429.7,347.2],[429.7,347.2],[500,347.2],[500,347.2],[500,347.2],[500,347.2],[500,347.2],[500,347.2]],"pairs_after":[0,0,0,0,0,0,0,0],"final":[0,8,0,0]},{"level":5,"arm":"sampling","actions":[[429.7,347.2],[429.7,347.2],[500,347.2],[500,347.2],null,[400,347.2],[562.5,347.2],[562.5,347.2]],"pairs_after":[0,0,0,0,0,0,0,0],"final":[0,8,1,1]},{"level":6,"arm":"sampling","actions":[[400,332.6],[400,332.6],[400,332.6],[500,332.6],[500,332.6],[429.7,332.6],[500,332.6],[500,332.6]],"pairs_after":[0,0,0,0,0,0,0,0],"final":[0,8,0,0]},{"level":6,"arm":"control","actions":[[400,332.6],[400,332.6],[400,332.6],[400,332.6],[400,332.6],[400,332.6],[400,332.6],[400,332.6]],"pairs_after":[0,0,0,0,0,0,0,0],"final":[0,8,0,0]}]
+          JSON
+          cat > recovery.py <<'PY'
+          """GGA51-R offline evaluation. Replay only recorded public benchmark actions.
+          Never read game internals, face-down values or hints outside visible text.
+          """
+          from collections import Counter
+          from dataclasses import dataclass
+
+
+          @dataclass(frozen=True)
+          class View:
+              badge: str
+              faces: tuple   # In display order, '?' for a face-down card
+              pairs: int
+              total: int
+              turns: int
+              misses: int
+
+
+          def cue(v, history):
+              if v.badge != 'REMEMBER':
+                  return False
+              count = Counter(v.faces)
+              single = [s for s,n in count.items() if s != '?' and n == 1]
+              assert len(single) == 1
+              return any(name == single[0] and v.faces[i] == '?'
+                         for old in history for i,name in enumerate(old.faces))
+
+
+          def summarize(views):
+              result = Counter()
+              failed = set()
+              events = []
+              for i,(before,after) in enumerate(zip(views,views[1:])):
+                  assert before.total == after.total and before.pairs + before.misses == before.turns
+                  short = cue(before,views[max(0,i-2):i])
+                  long = cue(before,views[:i])
+                  assert not short or long
+                  hit = after.pairs > before.pairs
+                  new_turn = after.turns > before.turns
+                  result['short_cue'] += int(short)
+                  result['long_cue'] += int(long)
+                  result['short_taken'] += int(short and hit)
+                  result['long_taken'] += int(long and hit)
+                  result['unchanged'] += int(before == after)
+                  result['reset_steps'] += int(before.badge == 'RESET')
+                  result['resets'] += int(before.badge == 'RESET' and after.badge == 'READY')
+                  result['recovered_turns'] += int(before.misses > 0 and new_turn)
+                  result['distinct_opened'] = sum(any(v.faces[t]!='?' for v in views[:i+2])
+                                                  for t in range(len(before.faces)))
+                  if after.misses > before.misses:
+                      assert after.badge == 'RESET'
+                      c = Counter(after.faces)
+                      miss = tuple(j for j,s in enumerate(after.faces) if s!='?' and c[s]==1)
+                      assert len(miss)==2
+                      result['same_miss_again'] += int(miss in failed)
+                      failed.add(miss)
+                  code = ('hit' if hit else 'miss' if new_turn else 'unchanged' if before==after
+                          else 'reset' if before.badge=='RESET' else 'reveal')
+                  events.append(code)
+              result['steps'] = len(events)
+              result['same_miss_again'] += 0
+              result['pairs'] = views[-1].pairs
+              result['turns'] = views[-1].turns
+              return dict(result, events=events)
+          PY
+          cat > test_recovery.py <<'PY'
+          from recovery import View, summarize
+          import unittest
+
+          def v(b,x,n=0,m=0):
+              return View(b,tuple(x),n,3,n+m,m)
+
+
+          class Checks(unittest.TestCase):
+              def setUp(self):
+                  self.states = [v('READY','??????'),v('REMEMBER','A?????'),v('RESET','AB????',0,1),
+                                 v('READY','??????',0,1)]
+
+              def test_recent_opportunity(self):
+                  seq = self.states+[v('REMEMBER','??A???',0,1),v('READY','A?A???',1,1)]
+                  a = summarize(seq)
+                  self.assertEqual((a['short_cue'],a['long_cue'],a['short_taken'],a['recovered_turns']),(1,1,1,1))
+
+              def test_old_only(self):
+                  a=summarize(self.states + [self.states[-1],v('REMEMBER','??A???',0,1),v('READY','A?A???',1,1)])
+                  self.assertEqual((a['short_cue'],a['long_cue'],a['long_taken'],a['unchanged']),(0,1,1,1))
+
+              def test_same_mismatch_not_a_cue(self):
+                  a=summarize(self.states+[v('REMEMBER','?B????',0,1),v('RESET','AB????',0,2)])
+                  self.assertEqual((a['short_cue'],a['same_miss_again'],a['resets'],a['distinct_opened']),(0,1,1,2))
+
+              def test_stalled_reset(self):
+                  a=summarize(self.states[:3]+[self.states[2]]*3)
+                  self.assertEqual((a['reset_steps'],a['resets'],a['unchanged']),(3,0,3))
+          PY
+          cat > replay.py <<'PY'
+          import json
+          import re
+          import hashlib
+          import urllib.request
+          from pathlib import Path
+
+          from playwright.sync_api import sync_playwright
+          from recovery import View, summarize
+
+          repo='https://raw.githubusercontent.com/game2player/Game2Player/ea62b0db14efd2a85d30240d7b89dc36077a91fa/benchmark/playerbench/originals/105_memory-match/'
+          pins={'index.html':'9968de88a7e3e406e6f323ed6bc44f526d90ca7f','game.js':'cb389a6e5f533e3f5b932789bd4ec169f73ca3a0','game_api.js':'d611304eca79332d02ce24425f7330257d4fed25','styles.css':'12868471b151dc593666c785a2bc884b29489605'}
+          game=Path('game').resolve();game.mkdir()
+          for file,sha in pins.items():
+              with urllib.request.urlopen(repo+file,timeout=30) as response: data=response.read(1000000)
+              assert hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()==sha
+              (game/file).write_bytes(data)
+          print('Replay source pins verified',flush=True)
+
+          def score(page):
+              parsed=re.fullmatch(r'\s*(\d+)\s*/\s*(\d+)\s*',page.locator('#pairs-value').inner_text())
+              assert parsed
+              return [int(parsed[1]),int(parsed[2]),int(page.locator('#moves-value').inner_text()),int(page.locator('#misses-value').inner_text())]
+          def opened(browser,level):
+              context=browser.new_context(viewport={'width':1280,'height':720},offline=True)
+              page=context.new_page()
+              # File only; deny network and don't expose executable page state to model.
+              page.route('**/*',lambda route: route.continue_() if route.request.url.startswith('file:') else route.abort())
+              page.goto((game/'index.html').as_uri()+'?level='+str(level))
+              page.locator('#app[data-ready="true"]').wait_for(timeout=10000)
+              assert score(page)[0]==0 and score(page)[1]>0
+              return context,page
+
+          def view(page):
+              badge = page.locator('#phase-badge').inner_text().strip()
+              assert badge in {'READY','REMEMBER','RESET','COMPLETE'}
+              # Enumerate only visible cell text as displayed, never engine or data fields.
+              labels = page.get_by_role('gridcell').all_inner_texts()
+              faces = tuple(label.strip().splitlines()[-1].strip() for label in labels)
+              counts = score(page)
+              assert len(faces) == counts[1]*2
+              return View(badge,faces,*counts)
+
+
+          def replay(browser, trace):
+              ctx,page=opened(browser,trace['level'])
+              try:
+                  history=[view(page)]
+                  details=[]
+                  for action,expected in zip(trace['actions'],trace['pairs_after'],strict=True):
+                      before=history[-1]
+                      target="invalid"
+                      dist=None
+                      if action is not None:
+                          x,y=action
+                          assert all(type(q) in (int,float) and 0<=q<=1000 for q in action)
+                          px,py=round(x*1279/1000),round(y*719/1000)
+                          # Rendered target geometry only. Never inspect attributes, engine or hidden cards.
+                          idx, dist=page.get_by_role('gridcell').evaluate_all("""(els,[x,y])=>{
+                             const at=document.elementFromPoint(x,y);
+                             const index=els.findIndex(el=>el.contains(at));
+                             const d=Math.min(...els.map(el=>{
+                                const b=el.getBoundingClientRect();
+                                return Math.hypot(Math.max(0,b.left-x,x-b.right),Math.max(0,b.top-y,y-b.bottom));
+                             }));
+                             return [index,Math.round(d*100)/100];
+                          }""",[px,py])
+                          target='gap' if idx<0 else 'down' if before.faces[idx]=='?' else 'up'
+                          page.mouse.click(px,py)
+                          page.wait_for_timeout(150)
+                      history.append(view(page))
+                      details.append([before.badge,target,dist])
+                      assert history[-1].pairs==expected, 'observed pair count diverged'
+                  assert score(page)==trace['final'], 'final counts diverged'
+                  return dict(level=trace['level'],arm=trace['arm'],details=details,**summarize(history))
+              finally:
+                  ctx.close()
+
+
+          traces=json.loads(Path('traces.json').read_text())
+          assert len(traces)==12 and {(t['level'],t['arm']) for t in traces}=={
+              (i,a) for i in range(1,7) for a in ('control',('history','feedback','sampling')[(i-1)//2])}
+          assert all(len(t['actions'])==8 for t in traces)
+          with sync_playwright() as p:
+              browser=p.chromium.launch(headless=True)
+              results=[replay(browser,t) for t in traces]
+              browser.close()
+          for row in results:
+              print('EDA_G '+json.dumps(row,allow_nan=False),flush=True)
+          PY
+          python -m py_compile replay.py
+          python -m unittest -v test_recovery
+          python -m pip install --quiet --disable-pip-version-check playwright==1.58.0
+          python -m playwright install chromium
+          python -u replay.py
