@@ -1,0 +1,198 @@
+# Question: do public practice games have comparable observation costs and screen change under a neutral policy?
+# Sample all 4 with 15s configured game time, original skip and 100ms pause. No agent or private games.
+# Evidence: 160x90 luminance entropy, adjacent differences >=16/255, observation/command times and terminal score only.
+# Decision: report game-specific medians when costs or motion differ by >=2x. No score or genre generalization.
+# Check complete frame coverage. Missing scores stay missing. No screenshots/videos/trajectories exported.
+name: GGA public four-game screen and timing distributions
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: [.github/workflows/exp-gga-eda-four-games.yml]
+permissions:
+  actions: read
+concurrency:
+  group: gga-research-single
+  cancel-in-progress: false
+jobs:
+  measure:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    steps:
+      - name: Exclude competing repository work
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            test -z "$(printf '%s\n' "$ids" | grep -v -x "$GITHUB_RUN_ID" | sed '/^$/d')"
+          done
+      - name: Prepare visual measurements
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/gga_eda/data" "$RUNNER_TEMP/gga_eda/config"
+          cat > "$RUNNER_TEMP/gga_eda/timing.py" <<'PY'
+          import sys, time, json, io, base64, dataclasses, math, statistics
+          from tempfile import TemporaryDirectory
+          from PIL import Image,ImageChops
+          GAMES=("asteroid_capitalist","blarglike","cavebots","off_line")
+
+          def image_of(o,depth=0):
+              if depth>3 or o is None: return None
+              if isinstance(o,Image.Image): return o.convert("L").resize((160,90))
+              if isinstance(o,str) and (o.startswith("data:image/") or len(o)>600):
+                  try:o=base64.b64decode(o.split(",")[-1],validate=True)
+                  except Exception:return None
+              if isinstance(o,(bytes,bytearray,memoryview)):
+                  try:
+                      with Image.open(io.BytesIO(o)) as p:return image_of(p,depth+1)
+                  except Exception:return None
+              if type(o).__module__.startswith('numpy') and getattr(o,"ndim",0) in (2,3):
+                  return image_of(Image.fromarray(o),depth+1)
+              if isinstance(o,(list,tuple)):
+                  for x in reversed(o[-3:]):
+                      v=image_of(x,depth+1)
+                      if v is not None:return v
+                  return None
+              if isinstance(o,dict):keys=o.keys()
+              elif dataclasses.is_dataclass(o):keys=[f.name for f in dataclasses.fields(o)]
+              else: keys=['image','screenshot','screen','frame','pixels','images','frames','image_bytes','screenshot_bytes','image_b64']
+              for k in keys:
+                  if not isinstance(k,str) or k.startswith('_'):continue
+                  if not any(x in k.lower() for x in ('image','screenshot','screen','frame','pixel','jpeg','png','picture','visual')) and not (depth>0 and k in ('data','bytes','content')):continue
+                  candidate=o[k] if isinstance(o,dict) else getattr(o,k,None)
+                  if callable(candidate):continue
+                  v=image_of(candidate,depth+1)
+                  if v is not None:return v
+              return None
+
+          def fraction(diff,cut=16):
+              return sum(diff.histogram()[cut:])/14400
+
+          def texture(img):
+              a=fraction(ImageChops.difference(img,ImageChops.offset(img,1,0)))
+              b=fraction(ImageChops.difference(img,ImageChops.offset(img,0,1)))
+              return (a+b)/2
+
+          def quant(v,p):
+              return round(sorted(v)[max(0,math.ceil(len(v)*p)-1)],6) if v else None
+
+          def play(factory,name,seconds=15,delay=.10):
+              t0=time.monotonic()
+              with TemporaryDirectory() as tmp:
+                  phase="construct"
+                  try:
+                      g=factory(name,video_dir=tmp)
+                      try:
+                          phase="init"
+                          g.initialize({"minutes":seconds/60})
+                          ts=time.monotonic()
+                          tools=g.tools()
+                          tools_n=len(tools) if isinstance(tools,(list,tuple,dict)) else None
+                          obs_ms=[]; act_ms=[]; extract_ms=[]; edges=[]; ent=[]; delta=[]; last=None; unique=set()
+                          while not g.is_terminal():
+                              if time.monotonic()-t0>170 or len(obs_ms)>500:raise TimeoutError
+                              phase="observe"
+                              t=time.monotonic();obs=g.get_observation();t1=time.monotonic()
+                              obs_ms.append((t1-t)*1000)
+                              img=image_of(obs)
+                              if img is not None:
+                                  edges.append(texture(img));ent.append(img.entropy())
+                                  unique.add(img.tobytes())
+                                  if last is not None:delta.append(fraction(ImageChops.difference(last,img)))
+                              last=img
+                              t2=time.monotonic();extract_ms.append((t2-t1)*1000)
+                              phase="action"
+                              res=g.handle_tool("skip",{})
+                              act_ms.append((time.monotonic()-t2)*1000)
+                              if res.get("ok") is not True and not g.is_terminal():raise RuntimeError
+                              time.sleep(delay)
+                          end=time.monotonic()
+                          phase="terminal"
+                          score=None
+                          try:
+                              v=g.get_score()
+                              if type(v) in (float,int) and math.isfinite(v) and 0<=v<=1:score=float(v)
+                          except Exception:pass
+                      finally:g.stop()
+                      phase="aggregate"
+                      assert obs_ms and len(act_ms)==len(obs_ms)
+                      return dict(game=name,turns=len(obs_ms),frames=len(edges),unique=len(unique),tools_n=tools_n,
+                          init_s=round(ts-t0,3),play_s=round(end-ts,3),wall_s=round(time.monotonic()-t0,3),
+                          obs50=quant(obs_ms,.50),obs95=quant(obs_ms,.95),act50=quant(act_ms,.5),
+                          act95=quant(act_ms,.95),measure95=quant(extract_ms,.95),entropy50=quant(ent,.5),
+                          density50=quant(edges,.5),change50=quant(delta,.5),change95=quant(delta,.95),
+                          transitions=len(delta),almost_static=sum(v<.001 for v in delta),terminal_score=score)
+                  except Exception as e:
+                      print("PROFILE_ERROR "+json.dumps(dict(game=name,phase=phase,kind=type(e).__name__)),flush=True)
+                      return None
+
+          if sys.argv[1]=='selftest':
+              class Fake:
+                  def __init__(self,*args,**kw):self.i=0
+                  def initialize(self,x):pass
+                  def is_terminal(self):return self.i>=3
+                  def tools(self):return ['skip']
+                  def get_observation(self):return dict(image=Image.new('RGB',(200,100),'black' if self.i<2 else 'white'))
+                  def handle_tool(self,k,s):
+                      assert k=='skip' and not s
+                      self.i+=1
+                      return {'ok':True}
+                  def get_score(self):assert self.is_terminal();return .23
+                  def stop(self):pass
+              r=play(Fake,"test",delay=0)
+              assert (r['unique'],r['frames'],r['transitions'],r['almost_static'],r['change95'],r['terminal_score'])==(2,3,2,1,1,.23)
+              b=io.BytesIO();Image.new('L',(160,90),200).save(b,format="PNG")
+              assert image_of(dict(screenshot=b.getvalue())).getpixel((0,0))==200
+              assert image_of(dict(hidden='no',program=[b.getvalue()])) is None
+              assert quant([],0.5) is None
+              print("public pixel + timing controls verified")
+          else:
+              from gga.game import Game
+              rows=[]
+              for name in GAMES:
+                  r=play(Game,name)
+                  if r:
+                      print('PROFILE '+json.dumps(r,allow_nan=False),flush=True);rows.append(r)
+              assert len(rows)==4 and all(r['frames']==r['turns'] and r['frames']>1 for r in rows)
+          PY
+          python -m py_compile "$RUNNER_TEMP/gga_eda/timing.py"
+      - name: Install the established local CPU practice dependencies
+        run: |
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5 playwright==1.60.0 pillow
+          python "$RUNNER_TEMP/gga_eda/timing.py" selftest
+          python -m playwright install --with-deps chromium > "$RUNNER_TEMP/gga_eda/chromium.log" 2>&1 || { echo chromium_install_failed; exit 1; }
+      - name: Read official practice package into temporary runner storage
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$RUNNER_TEMP/gga_eda"
+          export KAGGLE_CONFIG_DIR="$root/config"
+          timeout 90s kaggle competitions download -c generalist-gaming-agent -p "$root" > "$root/read.log" 2>&1 || { echo official_package_read_failed; exit 1; }
+          python -m zipfile -e "$root/generalist-gaming-agent.zip" "$root/data" > "$root/unpack.log" 2>&1 || { echo official_package_unpack_failed; exit 1; }
+      - name: Measure screen and timing distributions without Kaggle credentials or GPU
+        env:
+          GGA_HEADLESS: '1'
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/gga_eda"
+          mapfile -t sources < <(find "$root/data" -type f -path '*/gga/game.py')
+          test "${#sources[@]}" = 1 || { echo official_practice_harness_unavailable_or_ambiguous; exit 1; }
+          hash=$(sha256sum "${sources[0]}" | cut -d' ' -f1)
+          test "$hash" = aa9cc269215df001d8c889c0b0d3f5249b01f6578c24002021697320734b1527 || { echo public_game_module_hash_mismatch; exit 1; }
+          cd "$(dirname "$(dirname "${sources[0]}")")"
+          export PYTHONPATH="$PWD"
+          rc=0
+          timeout 750s python -u "$root/timing.py" run > "$root/probe.log" 2>&1 || rc=$?
+          grep -E '^PROFILE(_ERROR)? \{' "$root/probe.log" || true
+          echo "practice_exit=$rc"
+          test "$rc" -eq 0
+          test "$(grep -c '^PROFILE {' "$root/probe.log")" -eq 4
+      - name: Remove all temporary files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/gga_eda"
+
