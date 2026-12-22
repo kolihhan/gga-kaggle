@@ -1,0 +1,101 @@
+name: GGA-75C pairing instrumentation only, no model or score
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/exp-gga75c-wall-time.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: gga-research-single
+  cancel-in-progress: false
+jobs:
+  grounding:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Both repositories in-flight guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            for repo in kolihhan/name-kaggle kolihhan/gga-kaggle; do
+              ids=$(gh api --paginate "repos/$repo/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+              for id in $ids; do test "$repo" = "$GITHUB_REPOSITORY" && test "$id" = "$GITHUB_RUN_ID"; done
+              echo "$repo $state other runs=0"
+            done
+          done
+      - name: Audit time, random draws, geometry and pixels only on fresh scenes
+        run: |
+          set -eu
+          git clone --quiet https://github.com/raikardivya15/Bubble-Pop-Combo.git bounce
+          cd bounce
+          git checkout --quiet 914c187fc351fd8741f43c7014b89d59841b99da
+          test "$(git rev-parse HEAD)" = "914c187fc351fd8741f43c7014b89d59841b99da"
+          grep -q 'MIT License' LICENSE
+          cd ..
+          python -m pip install --quiet pillow==11.0.0 playwright==1.51.0 opencv-python-headless==4.11.0.86 numpy==1.26.4
+          python -m playwright install chromium
+          cat > check.py <<'PY'
+          import json,io,time
+          import numpy as np
+          from PIL import Image
+          from playwright.sync_api import sync_playwright
+          def rgb(png):
+              return np.asarray(Image.open(io.BytesIO(png)).convert("RGB"))
+          def new_scene(browser,seed,phase):
+              ctx=browser.new_context(viewport={"width":1000,"height":1000},device_scale_factor=1,service_workers="block")
+              ctx.route("**/*",lambda r:r.continue_() if r.request.url.startswith("http://127.0.0.1:8765/") else r.abort())
+              page=ctx.new_page()
+              page.add_init_script(script=f"""let s={seed}>>>0; window.drawCount=0; Math.random=()=>{{window.drawCount++;s=(Math.imul(s,1664525)+1013904223)>>>0;return s/4294967296}};
+              let n=0; new MutationObserver(records=>{{for(const record of records)for(const e of record.addedNodes)if(e.nodeType===1&&e.classList.contains('bubble'))e.dataset.evalId=String(++n)}}).observe(document,{{subtree:true,childList:true}});""")
+              page.add_init_script(script="""(()=>{
+                  let now=0, id=0; const timers=new Map(), frames=new Map();
+                  window.setInterval=(fn,ms,...args)=>{const k=++id;timers.set(k,{fn,args,ms:Math.max(1,Number(ms)||1),at:now+Math.max(1,Number(ms)||1)});return k};
+                  window.clearInterval=k=>timers.delete(k);
+                  window.requestAnimationFrame=fn=>{const k=++id;frames.set(k,{fn,at:(Math.floor(now*60/1000+1e-9)+1)*1000/60});return k};
+                  window.cancelAnimationFrame=k=>frames.delete(k);
+                  window.__testAdvance=ms=>{const end=now+ms;let count=0;while(true){
+                    let at=Infinity, which=null, key=null;
+                    for(const [k,v] of timers)if(v.at<at){at=v.at;which=timers;key=k}
+                    for(const [k,v] of frames)if(v.at<at){at=v.at;which=frames;key=k}
+                    if(at>end)break;if(++count>100000)throw Error('clock cap');now=at;
+                    const v=which.get(key); if(which===timers){v.at+=v.ms;v.fn(...v.args)}else{which.delete(key);v.fn(now)}
+                  }now=end;return count};
+              })()""")
+              page.goto("http://127.0.0.1:8765/",wait_until="load",timeout=15000)
+              page.evaluate("ms=>window.__testAdvance(ms)",phase)
+              return ctx,page,page.screenshot(animations="disabled")
+          def geometry(page):
+              return page.evaluate("()=>[window.drawCount,...Array.from(document.querySelectorAll('.bubble'),b=>[b.dataset.evalId,b.style.cssText,b.getBoundingClientRect().toJSON()])]")
+          def diff(a,b):
+              d=np.any(rgb(a)!=rgb(b),axis=-1)
+              y,x=np.where(d)
+              return [int(d.sum()),[int(x.min()),int(y.min()),int(x.max()),int(y.max())] if len(x) else []]
+          with sync_playwright() as pw:
+              browser=pw.chromium.launch(headless=True,args=["--mute-audio","--disable-background-timer-throttling"])
+              for seed,phase in [(5039,3100),(6143,4100),(7297,4900),(8389,5700)]:
+                  a,p,old=new_scene(browser,seed,phase)
+                  b,q,old2=new_scene(browser,seed,phase)
+                  states=[geometry(p),geometry(q)]
+                  time.sleep(2.813)
+                  for page in (p,q): page.evaluate("()=>document.elementFromPoint(500,500)?.closest('.bubble')?.dataset.evalId||null")
+                  lag=diff(p.screenshot(animations="disabled"),q.screenshot(animations="disabled"))
+                  same_before=states==[geometry(p),geometry(q)]
+                  for page in (p,q):page.evaluate("ms=>window.__testAdvance(ms)",2813)
+                  pp,qq=geometry(p),geometry(q)
+                  after=q.screenshot(animations="disabled")
+                  other=p.screenshot(animations="disabled")
+                  repeat=q.screenshot(animations="disabled")
+                  print("AUDIT",json.dumps(dict(seed=seed,lag=lag,same_before=same_before,initial=diff(old,old2),pre_equal=states[0]==states[1],draws=[pp[0],qq[0]],geometry_equal=pp[1:]==qq[1:],post=diff(after,other),same_page=diff(after,repeat))),flush=True)
+                  a.close();b.close()
+              browser.close()
+          PY
+          python -m py_compile check.py
+          python -m http.server 8765 --bind 127.0.0.1 --directory bounce >/tmp/serve.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" || true' EXIT
+          sleep 1
+          timeout 90 python -u check.py
