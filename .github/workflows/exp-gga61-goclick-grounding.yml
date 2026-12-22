@@ -1,0 +1,128 @@
+name: GGA-61 GoClick public semantic grounding control
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/exp-gga61-goclick-grounding.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: gga-research-single
+  cancel-in-progress: false
+jobs:
+  grounding:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Both repositories in-flight guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            for repo in kolihhan/name-kaggle kolihhan/gga-kaggle; do
+              ids=$(gh api --paginate "repos/$repo/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+              for id in $ids; do test "$repo" = "$GITHUB_REPOSITORY" && test "$id" = "$GITHUB_RUN_ID"; done
+              echo "$repo $state other runs=0"
+            done
+          done
+      - name: Install pinned CPU dependencies without credentials
+        run: |
+          set -eu
+          python -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu torch==2.5.1 torchvision==0.20.1
+          python -m pip install --quiet transformers==4.45.0 timm==1.0.11 einops==0.8.0 pillow==11.0.0 safetensors==0.4.5 huggingface_hub==0.26.2
+      - name: Write and test independent fixture
+        run: |
+          set -eu
+          cat > gga61.py <<'PY'
+          import os,re,time,json
+          from pathlib import Path
+          from PIL import Image,ImageDraw,ImageFont
+          def parse(text):
+              matches=re.findall(r"<loc_(\d+)>,\s*<loc_(\d+)>",text)
+              if len(matches)!=1 or len(re.findall(r"<loc_\d+>",text))!=2:return None
+              x,y=map(int,matches[0]);return (x,y) if 0<=x<1000 and 0<=y<1000 else None
+          def hit(p,box):
+              return p is not None and box[0]<=p[0]<box[2] and box[1]<=p[1]<box[3]
+          def scene(i):
+              im=Image.new("RGB",(1000,1000),"#f1f4f7"); d=ImageDraw.Draw(im)
+              font=ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",30)
+              header=ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",42)
+              labels=[("Save","Cancel"),("Open","Close"),("Enable","Disable"),("Accept","Reject")][i]
+              pairs=[((130,260,420,380),(580,260,870,380)),((360,150,640,270),(360,690,640,810)),((100,640,370,760),(630,180,900,300)),((140,170,420,290),(580,720,860,840))][i]
+              if i%2:pairs=pairs[::-1]
+              d.text((500,70),"Settings",font=header,fill="#243247",anchor="mm")
+              for label,box in zip(labels,pairs):
+                  d.rounded_rectangle(box,radius=16,fill="#315d84",outline="#10283b",width=3)
+                  d.text(((box[0]+box[2])//2,(box[1]+box[3])//2),label,font=font,fill="white",anchor="mm")
+              return im,labels,pairs
+          def test():
+              assert parse("<s><loc_21>,<loc_999></s>")==(21,999)
+              assert parse("<loc_1000>,<loc_4>") is None and parse("<loc_1>,<loc_2><loc_3>") is None and parse("not available") is None
+              im,lab,boxes=scene(0);assert hit((200,300),boxes[0]) and not hit((200,300),boxes[1])
+              print("parser_scene_checks=PASS",flush=True)
+          if __name__=="__main__":
+              import argparse
+              ap=argparse.ArgumentParser();ap.add_argument("--test",action="store_true");args=ap.parse_args();test()
+              if args.test:raise SystemExit(0)
+              import torch
+              from transformers import AutoProcessor,AutoModelForCausalLM
+              torch.set_num_threads(2);torch.set_num_interop_threads(1)
+              path=os.environ["GOCLICK_PATH"]; t=time.perf_counter()
+              proc=AutoProcessor.from_pretrained(path,trust_remote_code=True,local_files_only=True)
+              model=AutoModelForCausalLM.from_pretrained(path,trust_remote_code=True,use_safetensors=True,local_files_only=True,torch_dtype=torch.float32,attn_implementation="eager").eval()
+              print("model_load_seconds=",round(time.perf_counter()-t,3),"parameters=",sum(p.numel() for p in model.parameters()),flush=True)
+              rows=[]
+              for i in range(4):
+                  im,labels,boxes=scene(i)
+                  for j in range(2):
+                      goal=labels[j]
+                      ts=time.perf_counter()
+                      inputs=proc(images=im,text=f"Where is the {goal} button element? (Output the center coordinates of the target)",return_tensors="pt",do_resize=True)
+                      with torch.inference_mode():
+                          out=model.generate(**inputs,do_sample=False,max_new_tokens=16,use_cache=True)
+                      decoded=proc.tokenizer.batch_decode(out,skip_special_tokens=False)[0]
+                      p=parse(decoded);elapsed=time.perf_counter()-ts
+                      row=dict(scene=i,query=j,valid=p is not None,hit=hit(p,boxes[j]),swapped_hit=hit(p,boxes[1-j]),elapsed=round(elapsed,3),point=p,decoded=decoded[:150])
+                      rows.append(row);print("GGA61_ROW "+json.dumps(row),flush=True)
+              good=sum(x["hit"] for x in rows);wrong=sum(x["swapped_hit"] for x in rows);valid=sum(x["valid"] for x in rows)
+              result=dict(n=len(rows),valid=valid,correct=good,swapped=wrong,max_seconds=max(x["elapsed"] for x in rows),median_seconds=sorted(x["elapsed"] for x in rows)[len(rows)//2],paired_both=sum(rows[i]["hit"] and rows[i+1]["hit"] for i in range(0,len(rows),2)))
+              print("GGA61_RESULT "+json.dumps(result),flush=True)
+          PY
+          python -m py_compile gga61.py
+          python gga61.py --test
+      - name: Fetch exact public model safe files only
+        env:
+          HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+        run: |
+          set -eu
+          python - <<'PY'
+          from huggingface_hub import HfApi,snapshot_download
+          from pathlib import Path
+          import json
+          repo="HongxinLi/GoClick-Base"
+          rev="05633a495f9d2ce823372d0c7fd9b0b4bb67c6fa"
+          info=HfApi().model_info(repo,revision=rev,token=False)
+          assert info.sha==rev and info.card_data.license=="mit", "revision/license changed"
+          path=snapshot_download(repo,revision=rev,token=False,allow_patterns=["*.json","*.py","model.safetensors","README.md"],ignore_patterns=["trainer_state.json"])
+          p=Path(path)
+          assert (p/"model.safetensors").stat().st_size>900_000_000
+          assert not any(x.suffix in (".bin",".pt",".pth",".pkl") for x in p.iterdir())
+          cfg=json.loads((p/"config.json").read_text())
+          assert cfg["model_type"]=="florence2"
+          source=(p/"processing_florence2.py").read_text()
+          assert "range(1000)" in source and "dequantize" in source
+          print("MODEL_REV="+rev, "safe_bytes="+str((p/"model.safetensors").stat().st_size), "coordinate_bins=1000",flush=True)
+          with open("model_path.txt","w") as out:out.write(path)
+          PY
+      - name: Offline CPU paired semantic grounding
+        env:
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+          HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+          CUDA_VISIBLE_DEVICES: ''
+        run: |
+          set -eu
+          export GOCLICK_PATH="$(cat model_path.txt)"
+          timeout 240 python -u gga61.py
