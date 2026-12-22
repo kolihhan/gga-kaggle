@@ -1,0 +1,192 @@
+name: GGA-56 CPU first-decode commissioning
+# CPU only; authored neutral visual fixture and Apache-2.0 weights; no competition data or credentials in model step.
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/exp-gga56-first-decode-commission.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  experiment:
+    runs-on: ubuntu-24.04
+    if: github.run_number == 1 && github.run_attempt == 1
+    timeout-minutes: 25
+    steps:
+      - name: Guard all repository runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+      - name: Install pinned CPU inference dependencies
+        run: |
+          set -eu
+          python -m pip install --quiet --disable-pip-version-check torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --quiet --disable-pip-version-check transformers==5.20.2 huggingface_hub pillow accelerate
+      # H: slowdown can be localized to load, encoding, first forward, or continued decode.
+      # E: one exact GGA54 control versus one GGA55 coordinate case on the same CPU host.
+      # D: two valid completions required before considering a matrix; otherwise stop.
+      # This is runtime commissioning, not a paired policy effectiveness test.
+      - name: Time established control and marked case
+        env:
+          OMP_NUM_THREADS: '4'
+          MKL_NUM_THREADS: '4'
+          HF_HUB_DISABLE_TELEMETRY: '1'
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+          lscpu | grep -E '^(Model name|CPU\(s\)|Flags):'
+          cat > gga56.py <<'PY'
+          import json, re, time, resource, shutil
+          from PIL import Image, ImageDraw
+          import torch
+          from huggingface_hub import snapshot_download
+          from transformers import AutoProcessor, AutoModelForImageTextToText
+          
+          import os, sys, threading
+          def emit(stage, **kw):
+              print("GGA56 "+json.dumps(dict(stage=stage, run=sys.argv[1], **kw)), flush=True)
+          
+          BOXES = [(86,48,274,150),(366,48,554,150),(86,210,274,312),(366,210,554,312)]
+          PALETTE = ['#d95565','#50a273','#4a83c6','#c6a234']
+          CASES = [(0,1),(3,1),(2,3),(0,3)]
+          def target(a,b):
+              return a if a//2 == b//2 else b
+          
+          def render(case, lit=None):
+              im = Image.new('RGB',(640,360),'#20252b')
+              d = ImageDraw.Draw(im)
+              for i,box in enumerate(BOXES):
+                  d.rounded_rectangle(box, radius=16, fill=PALETTE[(i+case)%4], outline='white' if i==lit else '#4d535b', width=9 if i==lit else 2)
+                  if i==lit:
+                      x,y,xx,yy=box
+                      d.ellipse(((x+xx)//2-14,(y+yy)//2-14,(x+xx)//2+14,(y+yy)//2+14),fill='white')
+              return im
+          
+          def parse(s):
+              calls=re.findall(r'<tool_call>\s*(.*?)\s*</tool_call>',s,re.S)
+              if len(calls)!=1:return None
+              try:v=json.loads(calls[0])
+              except (TypeError,ValueError):return None
+              if not isinstance(v,dict) or set(v)!={'name','arguments'} or v['name']!='computer_use':return None
+              a=v['arguments']
+              if not isinstance(a,dict) or not {'action','coordinate'}<=set(a)<={'action','coordinate','button','note'} or a['action']!='click' or a.get('button','left')!='left':return None
+              if 'note' in a and not isinstance(a['note'],str):return None
+              p=a['coordinate']
+              return p if isinstance(p,list) and len(p)==2 and all(type(v) in (int,float) and 0<=v<=1000 for v in p) else None
+          
+          def hit(p,i):
+              if p is None:return False
+              x,y=p[0]*639/1000,p[1]*359/1000
+              a,b,c,d=BOXES[i]
+              return a+5<=x<=c-5 and b+5<=y<=d-5
+          
+          from PIL import ImageFont
+          import random
+          COLORS=['#dc4953','#2e9a61','#3265be','#ab7610']
+          N=6
+          def fixture(case):
+              rng=random.Random(5527+case)
+              im=Image.new('RGB',(640,360),'#171d24')
+              d=ImageDraw.Draw(im)
+              color_order=rng.sample(range(4),4)
+              indices=rng.sample(range(1,5),4)
+              centers=[(135,85),(480,82),(147,268),(481,264)]
+              sizes=[(30,22),(43,19),(36,27),(45,23)]
+              rng.shuffle(sizes)
+              boxes={}
+              for i,((x,y),(rx,ry)) in enumerate(zip(centers,sizes)):
+                  x+=rng.randrange(-27,28); y+=rng.randrange(-18,19)
+                  box=(x-rx,y-ry,x+rx,y+ry)
+                  d.rounded_rectangle(box, radius=7, fill=COLORS[color_order[i]])
+                  d.text((x,y-ry-4),str(indices[i]),fill='white',anchor='ms',font=ImageFont.load_default(size=24))
+                  boxes[indices[i]]=box
+              target_idx=indices[color_order.index(case%4)]
+              return im, boxes, target_idx
+          def decode(raw,indexed,boxes):
+              m=re.fullmatch(r'\s*(?:<tool_call>\s*)?(.*?)\s*(?:</tool_call>)?\s*(?:<\|im_end\|>)?\s*',raw,re.S)
+              if not m:return None
+              try: obj=json.loads(m[1])
+              except (ValueError,TypeError):return None
+              if not isinstance(obj,dict) or set(obj)!={'name','arguments'} or obj['name']!='computer_use':return None
+              v=obj['arguments']; key='id' if indexed else 'coordinate'
+              if not isinstance(v,dict) or set(v)!={'action',key} or v['action']!='click':return None
+              p=v[key]
+              if indexed:
+                  if type(p) is not int or p not in boxes:return None
+                  a,b,c,d=boxes[p]
+                  return ((a+c)/2,(b+d)/2)
+              if not isinstance(p,list) or len(p)!=2 or not all(type(y) in (int,float) and 0<=y<=1000 for y in p):return None
+              return p[0]*639/1000,p[1]*359/1000
+          def hit_marked(p,b):
+              return p is not None and b[0]+3<=p[0]<=b[2]-3 and b[1]+3<=p[1]<=b[3]-3
+          
+          emit("cpu", threads=os.getenv("OMP_NUM_THREADS"), mkldnn=torch.backends.mkldnn.is_available())
+          torch.set_num_threads(4)
+          assert shutil.disk_usage('.').free>=12*1024**3
+          t=time.monotonic()
+          proc=AutoProcessor.from_pretrained(snapshot_download('Qwen/Qwen3.5-4B',revision='851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a',allow_patterns=['*.json','*.jinja','*.txt','LICENSE*'],ignore_patterns=['model.safetensors.index.json']),trust_remote_code=False,local_files_only=True)
+          model=AutoModelForImageTextToText.from_pretrained(snapshot_download('game2player/Game2Player-4B',revision='84a71e8d0d1afbf0846eba97caa7b4fb1cc6bb52',allow_patterns=['*.json','*.jinja','*.txt','*.safetensors','LICENSE*']),trust_remote_code=False,local_files_only=True,dtype=torch.bfloat16,low_cpu_mem_usage=True).eval()
+          emit("loaded", seconds=round(time.monotonic()-t,3), rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+          system='Use only the three screenshots. The white outline and white dot mark the flash in each of the first two screenshots. If the two flashed buttons were in the same horizontal row, click the first flashed button. Otherwise click the second flashed button. Choose its center in the third, unflashed screen. Return exactly one computer_use call with action click, coordinate [x,y] in 0..1000 across the full screen and optional button left. Example structure: <tool_call>{"name":"computer_use","arguments":{"action":"click","coordinate":[x,y]}}</tool_call>.'
+          control=sys.argv[1]=="control"
+          if control:
+              aa,bb=CASES[0]
+              imgs=[render(0,aa),render(0,bb),render(0)]
+              c=[]
+              for label,img in zip(['First flash','Second flash','Current decision screen'],imgs):
+                  c.extend([{'type':'text','text':label},{'type':'image','image':img}])
+              msgs=[{'role':'system','content':[{'type':'text','text':system}]},{'role':'user','content':c}]
+          else:
+              im, boxes, truth=fixture(0)
+              imgs=[im]
+              prompt_text='Click the center of the red rectangle. Use [x,y] from 0 to 1000 on the whole screenshot, clicking inside the desired rectangle. Return one tool call only, name computer_use, arguments action click and coordinate. The small number above each rectangle is its ID.'
+              msgs=[{'role':'user','content':[{'type':'image','image':im},{'type':'text','text':prompt_text}]}]
+          t=time.monotonic()
+          prompt=proc.apply_chat_template(msgs,tokenize=False,add_generation_prompt=True,enable_thinking=False)
+          inp=proc(text=[prompt],images=imgs,return_tensors='pt',add_special_tokens=False)
+          emit("encoded", seconds=round(time.monotonic()-t,3), shapes={k:list(v.shape) for k,v in inp.items()}, image_grids=inp["image_grid_thw"].tolist())
+          calls=[]
+          def on_forward(*_):
+              calls.append(round(time.monotonic()-t,3))
+              if len(calls)<=2:
+                  emit("forward", index=len(calls), seconds_since_generate=calls[-1])
+          hook=model.register_forward_hook(on_forward)
+          def kill():
+              emit("generation_deadline", seconds=110)
+              os._exit(124)
+          watch=threading.Timer(110,kill)
+          watch.daemon=True
+          t=time.monotonic()
+          watch.start()
+          try:
+              with torch.inference_mode():
+                  out=model.generate(**inp,do_sample=False,max_new_tokens=96,stop_strings=['</tool_call>'],tokenizer=proc.tokenizer)
+          finally:
+              watch.cancel()
+              hook.remove()
+          new=out[0,inp['input_ids'].shape[-1]:]
+          raw=proc.tokenizer.decode(new,skip_special_tokens=False)
+          pred=parse(raw) if control else decode(raw,False,boxes)
+          emit("finished", valid=pred is not None, hit=hit(pred,target(aa,bb)) if control else hit_marked(pred,boxes[truth]), tokens=int(new.numel()), seconds=round(time.monotonic()-t,3), forward_count=len(calls))
+          sys.exit(0 if pred is not None else 3)
+          PY
+          python -m py_compile gga56.py
+          python - <<'PY'
+          import ast
+          from pathlib import Path
+          t=ast.parse(Path('gga56.py').read_text())
+          names={n.name for n in t.body if isinstance(n,ast.FunctionDef)}
+          assert {'parse','hit','fixture','decode','hit_marked','on_forward','kill'} <= names
+          PY
+          c=0; g=0
+          timeout --kill-after=5s 7m python -u gga56.py control || c=$?
+          case "$c" in 0|3|124|137) ;; *) echo "Control setup failed: $c"; exit "$c";; esac
+          timeout --kill-after=5s 5m python -u gga56.py marked || g=$?
+          echo "GGA56 control_exit=$c marked_exit=$g"
+          test "$c" -eq 0 && test "$g" -eq 0
