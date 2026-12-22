@@ -1,0 +1,139 @@
+name: GGA-71 crossed lifetime and delay, TTL vs visual validation
+# Paired stress test on temporary modified MIT fixture. No official performance claim.
+# Hypothesis: appearance catches expired short-latency plans beyond TTL alone.
+# Require both mismatch directions, fewer stale clicks, >=2 more hits combined, no per-seed score loss for TTL+visual vs TTL.
+# CPU only; public MIT game, actual scoreboard; fixed oracle planner delay; no credentials, GPU, submission.
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/exp-gga71-ttl-cross.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  dual_layer:
+    runs-on: ubuntu-24.04
+    if: github.run_number == 1 && github.run_attempt == 1
+    timeout-minutes: 12
+    steps:
+      - name: Guard all repository runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            for repo in kolihhan/gga-kaggle kolihhan/name-kaggle; do
+              ids=$(gh api --paginate "repos/$repo/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+              for id in $ids; do if [ "$repo" != "$GITHUB_REPOSITORY" ] || [ "$id" != "$GITHUB_RUN_ID" ]; then exit 23; fi; done
+              echo "$repo $state other runs=0"
+            done
+          done
+      - name: Run public game transfer
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+          git clone --quiet https://github.com/christopherscott/whackamole.git public-game
+          git -C public-game checkout --quiet 259d44105ea4e2c41eb8d642158ec2e598cf5abe
+          test "$(git -C public-game rev-parse HEAD)" = 259d44105ea4e2c41eb8d642158ec2e598cf5abe
+          grep -q 'Permission is hereby granted' public-game/LICENSE
+          python -m pip install --quiet playwright==1.51.0 pillow==11.1.0
+          python -m playwright install chromium
+          python - <<'PY'
+          from pathlib import Path
+          f=Path("public-game/whackamole.js")
+          s=f.read_text()
+          assert s.count("if (popping) game.move();")==1
+          f.write_text(s.replace("if (popping) game.move();","if (popping) { poppingInterval = window.trialLives[moles]; game.move(); }"))
+          PY
+          python -m http.server 8765 --bind 127.0.0.1 --directory public-game > server.log 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          sleep 1
+          cat > gga71.py <<'PY'
+          import io, json, re, time, random
+          from PIL import Image, ImageChops, ImageStat, ImageDraw
+          from playwright.sync_api import sync_playwright
+          
+          SEEDS = [1069, 1723, 2381]
+          ARMS=["direct","ttl","both","vision"]
+          def schedule(seed):
+              rng=random.Random(seed+10000)
+              rows=[]
+              for _ in range(2):
+                  block=[(340,480),(1280,840),(1280,240),(340,830),(1220,380)]
+                  rng.shuffle(block)
+                  rows.extend((life+rng.randint(-25,25),delay+rng.randint(-20,20)) for life,delay in block)
+              return rows
+          def run(browser, seed, gated):
+              page = browser.new_page(viewport={"width": 900, "height": 700}, device_scale_factor=1)
+              page.add_init_script("let s="+str(seed)+"; Math.random=()=>((s=(Math.imul(1664525,s)+1013904223)>>>0)/4294967296);")
+              page.route("**/*", lambda route: route.continue_() if route.request.url.startswith("http://127.0.0.1:8765/") else route.abort())
+              trials=schedule(seed)
+              page.add_init_script("window.trialLives="+json.dumps([a for a,b in trials])+";")
+              page.goto("http://127.0.0.1:8765/index.html")
+              page.locator(".wam-startScreen").click(timeout=5000)
+              t0=time.monotonic()
+              prev=None; pending=None; appearances=0; clicks=0; stale=0; abstain=0; events=[]
+              def visible():
+                  return page.evaluate("""() => { const e=document.querySelector('.wam-pesky-mole'); if(!e || getComputedStyle(e).display==='none')return null; const r=e.getBoundingClientRect();return [r.x,r.y,r.width,r.height]; }""")
+              def frame(x,y):
+                  return Image.open(io.BytesIO(page.screenshot(clip={"x":x-20,"y":y-20,"width":40,"height":40}))).convert("RGB")
+              while time.monotonic()-t0 < 38:
+                  board=page.locator(".wam-scoreboard").text_content()
+                  if board.lower().startswith("final score:"):
+                      vals=re.search(r"(?i)Final Score:\s*(-?\d+)\s*Moles:\s*(\d+)\s*/\s*(\d+)",board)
+                      assert vals, board
+                      result={"seed":seed,"gated":gated,"score":int(vals[1]),"hits":int(vals[2]),"moles":int(vals[3]),"clicks":clicks,"stale":stale,"abstain":abstain,"wall_sec":round(time.monotonic()-t0,3),"events":events}
+                      page.close()
+                      assert result["moles"]==10 and clicks<=5
+                      return result
+                  pos=visible()
+                  if pos is None:
+                      prev=None
+                  elif pos != prev:
+                      prev=pos
+                      appearances+=1
+                      if pending is None and clicks<5:
+                          x=int(pos[0]+pos[2]/2);y=int(pos[1]+pos[3]/2)
+                          delay=trials[appearances-1][1]/1000
+                          capture=frame(x,y)
+                          pending=(time.monotonic()+delay,x,y,capture,appearances,delay)
+                  if pending is not None and time.monotonic()>=pending[0]:
+                      _,x,y,before,n,delay=pending;pending=None
+                      after=frame(x,y)
+                      # Fixed observation-only corruption in both arms; never alters game state.
+                      if n % 3 != 0:
+                          ImageDraw.Draw(after).rectangle((0,0,7,39),fill=(255,255,255))
+                      delta=ImageChops.difference(before,after)
+                      diff=sum(ImageStat.Stat(delta).mean)/3
+                      changed=sum(max(rgb)>20 for rgb in delta.getdata())/1600
+                      live=visible()
+                      valid=live is not None and live[0]<=x<live[0]+live[2] and live[1]<=y<live[1]+live[3]
+                      expired=(gated in ("ttl","both") and delay>.65)
+                      if expired or (gated in ("vision","both") and changed>.35):
+                          abstain+=1; action="abstain"
+                      else:
+                          page.mouse.click(x,y);clicks+=1;stale+=int(not valid);action="click"
+                      events.append({"appearance":n,"delay_ms":int(delay*1000),"pixel_diff":round(diff,2),"changed_fraction":round(changed,3),"occluded":n%3!=0,"visible_hit":valid,"action":action})
+                  time.sleep(.025)
+              print(json.dumps({"last_board":board,"appearances":appearances,"events":events}),flush=True)
+              page.close()
+              raise RuntimeError("terminal scoreboard missing within 32 s")
+          with sync_playwright() as p:
+              browser=p.chromium.launch(headless=True,args=["--no-sandbox"])
+              results=[]
+              for k,s in enumerate(SEEDS):
+                  for gated in ARMS[k:]+ARMS[:k]:
+                      result=run(browser,s,gated);results.append(result);print(json.dumps(result),flush=True)
+              browser.close()
+          rows={a:[x for x in results if x["gated"]==a] for a in ARMS}
+          brief={a:[[x["score"],x["hits"],x["stale"],x["clicks"]] for x in xs] for a,xs in rows.items()}
+          events=[e for x in rows["both"] for e in x["events"]]
+          short_bad=sum(e["delay_ms"]<=650 and not e["visible_hit"] for e in events)
+          long_good=sum(e["delay_ms"]>650 and e["visible_hit"] for e in events)
+          pairs=list(zip(rows["ttl"],rows["both"]))
+          gate=short_bad>0 and long_good>0 and sum(b["hits"]-a["hits"] for a,b in pairs)>=2 and sum(b["stale"]-a["stale"] for a,b in pairs)<0 and all(b["score"]>=a["score"] for a,b in pairs)
+          print("CROSS",json.dumps(dict(arms=brief,short_bad=short_bad,long_good=long_good,gate=gate)),flush=True)
+          PY
+          python -m py_compile gga71.py
+          python -u gga71.py
