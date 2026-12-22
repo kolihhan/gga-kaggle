@@ -1,0 +1,440 @@
+name: GGA-67 async consumption and independent VLM first-frame readout
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/exp-gga67-consume-readout.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: gga-research-single
+  cancel-in-progress: false
+jobs:
+  grounding:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Both repositories in-flight guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            for repo in kolihhan/name-kaggle kolihhan/gga-kaggle; do
+              ids=$(gh api --paginate "repos/$repo/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+              for id in $ids; do test "$repo" = "$GITHUB_REPOSITORY" && test "$id" = "$GITHUB_RUN_ID"; done
+              echo "$repo $state other runs=0"
+            done
+          done
+      - name: Install pinned CPU dependencies without credentials
+        run: |
+          set -eu
+          python -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu torch==2.5.1 torchvision==0.20.1
+          python -m pip install --quiet transformers==4.45.0 timm==1.0.11 einops==0.8.0 pillow==11.0.0 safetensors==0.4.5 huggingface_hub==0.26.2
+      - name: Fetch exact public model safe files only
+        env:
+          HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+        run: |
+          set -eu
+          python - <<'PY'
+          from huggingface_hub import HfApi,snapshot_download
+          from pathlib import Path
+          import json
+          repo="HongxinLi/GoClick-Base"
+          rev="05633a495f9d2ce823372d0c7fd9b0b4bb67c6fa"
+          info=HfApi().model_info(repo,revision=rev,token=False)
+          assert info.sha==rev and info.card_data.license=="mit", "revision/license changed"
+          path=snapshot_download(repo,revision=rev,token=False,allow_patterns=["*.json","*.py","model.safetensors","README.md"],ignore_patterns=["trainer_state.json"])
+          p=Path(path)
+          assert (p/"model.safetensors").stat().st_size>900_000_000
+          assert not any(x.suffix in (".bin",".pt",".pth",".pkl") for x in p.iterdir())
+          cfg=json.loads((p/"config.json").read_text())
+          assert cfg["model_type"]=="florence2"
+          source=(p/"processing_florence2.py").read_text()
+          assert "range(1000)" in source and "dequantize" in source
+          print("MODEL_REV="+rev, "safe_bytes="+str((p/"model.safetensors").stat().st_size), "coordinate_bins=1000",flush=True)
+          with open("model_path.txt","w") as out:out.write(path)
+          smol="HuggingFaceTB/SmolVLM-256M-Instruct"
+          i=HfApi().model_info(smol,revision="d039ab0",token=False)
+          assert i.sha.startswith("d039ab0") and i.card_data.license=="apache-2.0"
+          s=snapshot_download(smol,revision=i.sha,token=False,allow_patterns=["*.json","*.jinja","*.txt","model.safetensors","README.md"],ignore_patterns=["onnx/*"])
+          sp=Path(s);assert (sp/"model.safetensors").stat().st_size>300_000_000
+          assert json.loads((sp/"config.json").read_text())["model_type"]=="idefics3"
+          print("SMOL_REV="+i.sha+" bytes="+str((sp/"model.safetensors").stat().st_size),flush=True)
+          Path("smol_path.txt").write_text(s)
+          PY
+      - name: Prepare pinned public game without credentials or install hooks
+        run: |
+          set -eu
+          git clone --quiet https://github.com/neuralsorcerer/bubble-game.git bubble
+          cd bubble
+          git checkout --quiet 0dde2fe016036bc08662b81b933386e305768439
+          test "$(git rev-parse HEAD)" = "0dde2fe016036bc08662b81b933386e305768439"
+          grep -q 'MIT License' LICENSE
+          test "$(git hash-object package-lock.json)" = "14d4cbeb875ee7d19b0c0b0ee3c32bc17f5bd806"
+          node --version
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
+          cd ..
+          python -m venv --system-site-packages smolenv
+          smolenv/bin/python -m pip install --quiet transformers==4.49.0 huggingface_hub==0.29.3 tokenizers==0.21.0
+          cat > smolworker.py <<'PY'
+          import io,sys,json,base64,os,time
+          import torch
+          from PIL import Image
+          from transformers import AutoProcessor,AutoModelForVision2Seq
+          torch.set_num_threads(2);torch.set_num_interop_threads(1)
+          path=open("smol_path.txt").read().strip()
+          proc=AutoProcessor.from_pretrained(path,trust_remote_code=False,local_files_only=True)
+          model=AutoModelForVision2Seq.from_pretrained(path,trust_remote_code=False,local_files_only=True,use_safetensors=True,torch_dtype=torch.float32,_attn_implementation="eager").eval()
+          prompt=proc.apply_chat_template([{"role":"user","content":[{"type":"image"},{"type":"text","text":"Read the game instruction shown in this screenshot. What number does the game ask the player to pop next? Answer only the number, or UNKNOWN if not readable."}]}],add_generation_prompt=True)
+          print("READY",flush=True)
+          for line in sys.stdin:
+              try:
+                  im=Image.open(io.BytesIO(base64.b64decode(line.strip()))).convert("RGB")
+                  inputs=proc(text=prompt,images=[im],return_tensors="pt")
+                  with torch.inference_mode():
+                      output=model.generate(**inputs,max_new_tokens=8,do_sample=False,use_cache=True)
+                  out=proc.batch_decode(output[:,inputs["input_ids"].shape[1]:],skip_special_tokens=True)[0].strip()
+                  print(json.dumps({"answer":out}),flush=True)
+              except Exception as exc:
+                  print(json.dumps({"error":type(exc).__name__}),flush=True)
+          PY
+          smolenv/bin/python -m py_compile smolworker.py
+          python -m pip install --quiet playwright==1.51.0
+          python -m playwright install chromium
+          cat > gga67.py <<'PY'
+          import os,re,time,json,hashlib,io,subprocess,base64,select,atexit
+          from PIL import Image
+          from playwright.sync_api import sync_playwright
+          import torch
+          from transformers import AutoProcessor,AutoModelForCausalLM
+          
+          def parse(text):
+              a=re.findall(r"<loc_(\d+)>,\s*<loc_(\d+)>",text)
+              if len(a)!=1 or len(re.findall(r"<loc_\d+>",text))!=2:return None
+              x,y=map(int,a[0]);return (x,y) if 0<=x<1000 and 0<=y<1000 else None
+          
+          def verify_parser():
+              assert parse("<loc_12>,<loc_999>")==(12,999)
+              assert parse("<loc_1000>,<loc_3>") is None
+              assert parse("<loc_1>,<loc_2><loc_3>") is None
+          verify_parser()
+          torch.set_num_threads(2);torch.set_num_interop_threads(1)
+          path=os.environ["GOCLICK_PATH"]
+          proc=AutoProcessor.from_pretrained(path,trust_remote_code=True,local_files_only=True)
+          model=AutoModelForCausalLM.from_pretrained(path,trust_remote_code=True,use_safetensors=True,local_files_only=True,torch_dtype=torch.float32,attn_implementation="eager").eval()
+          
+          def locate(png,prompt):
+              im=Image.open(io.BytesIO(png)).convert("RGB")
+              assert im.size==(1000,1000)
+              t=time.monotonic()
+              inputs=proc(images=im,text=prompt,return_tensors="pt",do_resize=True)
+              with torch.inference_mode():
+                  out=model.generate(**inputs,do_sample=False,max_new_tokens=16,use_cache=True)
+              result=parse(proc.tokenizer.batch_decode(out,skip_special_tokens=False)[0])
+              return result,time.monotonic()-t
+
+          def ground(png,goal):
+              return locate(png,f"Where is a colored bubble button labeled {goal}? (Output the center coordinates of the target)")
+
+          # Separate pinned model process, no competition input or credentials;
+          # no DOM/absolute coordinates. Identical downstream GoClick in both arms.
+          worker=subprocess.Popen(["smolenv/bin/python","-u","smolworker.py"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,bufsize=1)
+          atexit.register(lambda:worker.terminate() if worker.poll() is None else None)
+          assert select.select([worker.stdout],[],[],120)[0],"planner startup timeout"
+          assert worker.stdout.readline().strip()=="READY","planner startup failed"
+          def read_goal(png):
+              start=time.monotonic()
+              worker.stdin.write(base64.b64encode(png).decode()+"\n");worker.stdin.flush()
+              assert select.select([worker.stdout],[],[],35)[0],"planner exceeds budget"
+              data=json.loads(worker.stdout.readline())
+              assert "error" not in data,"planner inference failed "+str(data.get("error"))
+              s=data["answer"]
+              if not re.fullmatch(r"\d{1,3}",s):return None,time.monotonic()-start,"abstain",None
+              return int(s),time.monotonic()-start,"recognized",None
+
+          def episode(browser,seed,arm):
+              ctx=browser.new_context(viewport={"width":1000,"height":1000},device_scale_factor=1,reduced_motion="reduce",service_workers="block")
+              ctx.route("**/*",lambda r:r.continue_() if r.request.url.startswith("http://127.0.0.1:8765/") else r.abort())
+              ctx.add_init_script(f"""(() => {{ let state={seed}; Math.random=()=>{{state=(1664525*state+1013904223)>>>0;return state/4294967296;}}; window.__seedForEval=(x)=>{{state=x;}}; }})()""")
+              page=ctx.new_page()
+              page.goto("http://127.0.0.1:8765/",wait_until="domcontentloaded",timeout=20000)
+              page.get_by_role("button",name=re.compile("^Rush")).click(timeout=10000)
+              page.get_by_role("button",name=re.compile("^Easy")).click(timeout=10000)
+              page.evaluate("(seed)=>window.__seedForEval(seed)",seed)
+              page.get_by_role("button",name=re.compile("^Play Rush")).click(timeout=10000)
+              hud=page.locator('[aria-label^="Pop the number "]')
+              hud.wait_for(timeout=10000); page.locator("button[data-bubble]").first.wait_for(timeout=10000)
+              start=time.monotonic();page.mouse.move(999,999)
+              def visible_goal_and_labels():
+                  goal=int(hud.get_attribute("aria-label").split()[-1])
+                  labels=page.locator("button[data-bubble]").evaluate_all("els=>els.map(x=>x.innerText.trim())")
+                  return goal,labels
+              first_goal,first_labels=visible_goal_and_labels()
+              assert len(first_labels)>=30 and str(first_goal) in first_labels
+              board_hash=hashlib.sha256(json.dumps([first_goal,first_labels]).encode()).hexdigest()
+              time.sleep(0.5)
+              png=page.screenshot(animations="disabled")
+              target,_=visible_goal_and_labels()
+              ctx.close()
+              cue,lat,status,_=read_goal(png)
+              row=dict(seed=seed,exact=cue==target,latency=round(lat,3),in_budget=lat<=4.5,status=status)
+              print("READOUT",json.dumps(row),flush=True)
+              return row
+          with sync_playwright() as pw:
+              browser=pw.chromium.launch(headless=True)
+              rows=[episode(browser,seed,"vlm") for seed in (307,331,353,379,401,439,461,499)]
+              browser.close()
+          print("STATIC",sum(r["exact"] for r in rows),sum(r["exact"] and r["in_budget"] for r in rows),flush=True)
+          PY
+          python -m py_compile gga67.py
+      - name: Paired async controller replay on GGA65 arena
+        run: |
+          cat > replay.py <<'PY'
+          import io, json, math, re, sys, threading, time
+          from collections import deque
+          from pathlib import Path
+          from PIL import Image, ImageDraw
+          
+          ARENA_HTML = """<!doctype html>
+          <html><head><meta charset="utf-8"><style>
+          body { margin: 0; background: #111; font-family: sans-serif; color: #eee; }
+          #arena { position: relative; width: 640px; height: 400px; background: #1d2228; overflow: hidden; cursor: crosshair; }
+          .static-d { position: absolute; width: 44px; height: 44px; background: #3b4450; border-radius: 6px; pointer-events: none; }
+          .dyn-d { position: absolute; width: 38px; height: 38px; background: #4a5568; border-radius: 50%; pointer-events: none; }
+          #target { position: absolute; width: 42px; height: 42px; background: #f59e0b; border-radius: 50%; display: none; }
+          #hud { padding: 8px 12px; font-size: 16px; }
+          </style></head><body>
+          <div id="hud">Status: <span id="status">READY</span> | Score: <span id="score">0</span> | Hits: <span id="hits">0</span> / <span id="total">10</span></div>
+          <div id="arena">
+            <div class="static-d" style="left:60px;top:60px"></div>
+            <div class="static-d" style="left:520px;top:70px"></div>
+            <div class="static-d" style="left:90px;top:290px"></div>
+            <div class="static-d" style="left:500px;top:280px"></div>
+            <div class="dyn-d" id="d0" style="left:150px;top:150px"></div>
+            <div class="dyn-d" id="d1" style="left:420px;top:210px"></div>
+            <div id="target"></div>
+          </div>
+          <script>
+          const arena = document.getElementById('arena');
+          const target = document.getElementById('target');
+          const d0 = document.getElementById('d0');
+          const d1 = document.getElementById('d1');
+          const statusEl = document.getElementById('status');
+          const scoreEl = document.getElementById('score');
+          const hitsEl = document.getElementById('hits');
+          let score = 0, hits = 0, spawned = 0, active = false, done = false, roundTimer = null;
+          const MAX_ROUNDS = 10;
+          function moveDistractors() {
+            if (done) return;
+            d0.style.left = Math.floor(40 + Math.random() * 540) + 'px';
+            d0.style.top = Math.floor(40 + Math.random() * 300) + 'px';
+            d1.style.left = Math.floor(40 + Math.random() * 540) + 'px';
+            d1.style.top = Math.floor(40 + Math.random() * 300) + 'px';
+          }
+          function finish() { done = true; active = false; target.style.display = 'none'; if (roundTimer) clearTimeout(roundTimer); statusEl.textContent = 'DONE'; }
+          function nextRound() {
+            if (spawned >= MAX_ROUNDS) { finish(); return; }
+            spawned += 1; moveDistractors();
+            target.style.left = Math.floor(50 + Math.random() * 520) + 'px';
+            target.style.top = Math.floor(50 + Math.random() * 280) + 'px';
+            target.style.display = 'block'; active = true;
+            roundTimer = setTimeout(() => { active = false; target.style.display = 'none'; setTimeout(nextRound, 250); }, 1100);
+          }
+          target.addEventListener('click', (e) => {
+            e.stopPropagation(); if (!active || done) return;
+            active = false; target.style.display = 'none'; if (roundTimer) clearTimeout(roundTimer);
+            hits += 1; score += 1000; scoreEl.textContent = String(score); hitsEl.textContent = String(hits);
+            setTimeout(nextRound, 220);
+          });
+          arena.addEventListener('click', () => {
+            if (done) return;
+            if (statusEl.textContent === 'READY') { statusEl.textContent = 'PLAYING'; setTimeout(nextRound, 200); }
+          });
+          </script></body></html>"""
+          
+          STAGES = ("observe", "policy", "tool", "total")
+          
+          def read_final(text):
+              m = re.search(r"Status:\s*DONE\s*\|\s*Score:\s*(-?\d+)\s*\|\s*Hits:\s*(\d+)\s*/\s*(\d+)", text, re.I)
+              return tuple(map(int, m.groups())) if m else None
+          
+          def small(im):
+              return im.convert("RGB").resize((128, 80), Image.Resampling.BOX)
+          
+          def mask(a, b, thr=28):
+              return [max(abs(x - y) for x, y in zip(p, q)) >= thr for p, q in zip(a.getdata(), b.getdata())]
+          
+          def proposal(background, current):
+              a, b = small(background), small(current)
+              w, h = b.size
+              active = set(i for i, x in enumerate(mask(a, b)) if x)
+              comps = []
+              while active:
+                  k = active.pop(); comp = [k]; q = deque([k])
+                  while q:
+                      j = q.popleft(); x, y = j % w, j // w
+                      for nx, ny in ((x-1,y),(x+1,y),(x,y-1),(x,y+1)):
+                          z = ny * w + nx
+                          if 0 <= nx < w and 0 <= ny < h and z in active:
+                              active.remove(z); q.append(z); comp.append(z)
+                  if len(comp) >= 6: comps.append(comp)
+              if not comps: return []
+              comps.sort(key=len, reverse=True)
+              pts = []
+              for comp in comps[:3]:
+                  cx = sum(j % w for j in comp) / len(comp)
+                  cy = sum(j // w for j in comp) / len(comp)
+                  k = min(comp, key=lambda j: ((j % w - cx)**2 + (j // w - cy)**2, j))
+                  pts.append(((k % w + 0.5)/w, (k // w + 0.5)/h))
+              return pts
+          
+          def semantic_color_roi(current):
+              # Generic warm-salience slow planner proxy (returns hue-salient ROI center, simulating VLM grounding output).
+              im = small(current)
+              w, h = im.size
+              px = list(im.getdata())
+              hits = [i for i, (r, g, b) in enumerate(px) if (r - b) > 80 and r > 160]
+              if len(hits) < 6: return None
+              cx = sum(i % w for i in hits) / len(hits)
+              cy = sum(i // w for i in hits) / len(hits)
+              return ((cx + 0.5) / w, (cy + 0.5) / h)
+          
+          def pct(values, p):
+              if not values: return 0.0
+              xs = sorted(values)
+              idx = min(len(xs) - 1, max(0, int(math.ceil(p * len(xs))) - 1))
+              return round(float(xs[idx]), 3)
+          
+          def summarize_timing(rows):
+              out = {"count": len(rows), "over_200ms": sum(1 for r in rows if r[3] > 200.0)}
+              for i, name in enumerate(STAGES):
+                  col = [r[i] for r in rows]
+                  out[name] = {"p50_ms": pct(col, 0.50), "p95_ms": pct(col, 0.95)}
+              return out
+          
+          def tests():
+              bg = Image.new("RGB", (640, 400), (29, 34, 40))
+              cur = bg.copy()
+              ImageDraw.Draw(cur).rectangle((220, 140, 262, 182), fill=(245, 158, 11))
+              roi = semantic_color_roi(cur)
+              assert roi and 0.32 < roi[0] < 0.44 and 0.32 < roi[1] < 0.48
+              assert semantic_color_roi(bg) is None
+              assert proposal(bg, bg) == []
+          
+          def run_live():
+              arena_path = Path("arena.html").resolve()
+              arena_path.write_text(ARENA_HTML, encoding="utf-8")
+              from playwright.sync_api import sync_playwright
+          
+              PLANNER_DELAY = 0.25  # bounded async latency proxy
+              STALE_TTL = 0.65
+          
+              def run_ep(browser, seed, arm):
+                  ctx = browser.new_context(viewport={"width": 700, "height": 480}, device_scale_factor=1)
+                  ctx.route("http**/*", lambda r: r.abort())
+                  ctx.add_init_script(f"{{let s={seed};Math.random=()=>{{s=(1664525*s+1013904223)>>>0;return s/4294967296;}};}}")
+                  page = ctx.new_page()
+                  page.goto(arena_path.as_uri(), wait_until="load", timeout=10000)
+                  arena = page.locator("#arena"); hud = page.locator("#hud")
+                  bounds = arena.bounding_box()
+                  bg = Image.open(io.BytesIO(page.screenshot(clip=bounds, timeout=3000))).convert("RGB")
+                  page.mouse.click(bounds["x"] + bounds["width"] * 0.5, bounds["y"] + bounds["height"] * 0.5)
+                  start = time.monotonic(); next_tick = start
+                  acts = 0; turns = 0; final = None; stage_rows = []
+                  planner_triggers = 0; stale_drops = 0
+                  lock = threading.Lock()
+                  planner_state = {"busy": False, "ts": 0.0, "roi": None}
+          
+                  def async_worker(frame, captured_at):
+                      time.sleep(PLANNER_DELAY)
+                      roi = semantic_color_roi(frame)
+                      with lock:
+                          planner_state["busy"] = False
+                          if roi is not None and (arm!="consume" or captured_at>planner_state.get("last",0)):
+                              planner_state["roi"] = roi
+                              planner_state["ts"] = captured_at
+          
+                  while time.monotonic() - start < 24:
+                      final = read_final(hud.inner_text(timeout=2000))
+                      if final is not None: break
+                      t0 = time.monotonic()
+                      cur = Image.open(io.BytesIO(page.screenshot(clip=bounds, timeout=3000))).convert("RGB")
+                      t1 = time.monotonic()
+                      pt = None
+                      if arm == "fast_only":
+                          pts = proposal(bg, cur)
+                          pt = pts[0] if pts else None
+                      elif arm == "sync_planner":
+                          planner_triggers += 1
+                          time.sleep(PLANNER_DELAY)
+                          pt = semantic_color_roi(cur)
+                      elif arm in ("async_planner","consume"):
+                          now = time.monotonic()
+                          with lock:
+                              busy = planner_state["busy"]
+                              roi, ts = planner_state["roi"], planner_state["ts"]
+                          if not busy:
+                              with lock: planner_state["busy"] = True
+                              planner_triggers += 1
+                              threading.Thread(target=async_worker, args=(cur, now), daemon=True).start()
+                          if roi is not None and (now - ts) <= STALE_TTL:
+                              pt = roi
+                          else:
+                              if roi is not None: stale_drops += 1
+                              pts = proposal(bg, cur)
+                              pt = pts[0] if pts else None
+                      t2 = time.monotonic()
+                      if acts < 10 and pt is not None:
+                          page.mouse.click(bounds["x"] + pt[0] * bounds["width"], bounds["y"] + pt[1] * bounds["height"])
+                          acts += 1
+                          if arm=="consume":
+                              with lock: planner_state.update(roi=None,last=time.monotonic())
+                          print("click",seed,arm,acts,pt,round(time.monotonic()-start,3))
+                      t3 = time.monotonic()
+                      turns += 1
+                      stage_rows.append(((t1-t0)*1000, (t2-t1)*1000, (t3-t2)*1000, (t3-t0)*1000))
+                      next_tick += 0.15
+                      if next_tick > time.monotonic(): time.sleep(next_tick - time.monotonic())
+                  timing = summarize_timing(stage_rows)
+                  assert final is not None and 0 <= final[1] <= final[2] == 10
+                  row = {"seed": seed, "arm": arm, "final": final, "clicks": acts, "turns": turns,
+                         "planner_triggers": planner_triggers, "stale_drops": stale_drops, "timing": timing}
+                  ctx.close()
+                  print("GGA67 " + json.dumps(row), flush=True)
+                  return row
+          
+              with sync_playwright() as p:
+                  b = p.chromium.launch(headless=True)
+                  rows = []
+                  for seed in (17, 93, 141):
+                      for arm in ("async_planner","consume"):
+                          rows.append(run_ep(b, seed, arm))
+                  b.close()
+          
+              def arm_rows(a):return [r for r in rows if r["arm"]==a]
+              diffs=[b["final"][1]-a["final"][1] for a,b in zip(arm_rows("async_planner"),arm_rows("consume"))]
+              print("CONSUME",diffs,flush=True)
+          
+          tests()
+          if sys.argv[1] == "test":
+              print("GGA67_TESTS_OK"); raise SystemExit(0)
+          run_live()
+          PY
+          python -u replay.py live
+      - name: Isolate VLM accuracy on eight independent opening screenshots
+        env:
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+          HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+          CUDA_VISIBLE_DEVICES: ''
+        run: |
+          set -eu
+          export GOCLICK_PATH="$(cat model_path.txt)"
+          python -m http.server 8765 --bind 127.0.0.1 --directory bubble/dist > /tmp/gga66-server.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" || true' EXIT
+          for i in 1 2 3 4 5; do curl -fsS http://127.0.0.1:8765/ >/dev/null && break; sleep 1; done
+          timeout 420 python -u gga67.py
