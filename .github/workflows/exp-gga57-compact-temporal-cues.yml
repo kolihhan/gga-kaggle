@@ -1,0 +1,89 @@
+name: GGA-57 compact temporal cue feasibility
+# CPU only; authored neutral visual fixture and Apache-2.0 weights; no competition data or credentials in model step.
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/exp-gga57-compact-temporal-cues.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  experiment:
+    runs-on: ubuntu-24.04
+    if: github.run_number == 1 && github.run_attempt == 1
+    timeout-minutes: 16
+    steps:
+      - name: Guard all repository runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+      # Hypothesis: real visual history lets a small model infer movement direction faster than the retired CPU actor path.
+      # Paired authored cases: correct earlier frame vs repeated final frame; identical final frame and prompt.
+      # Advance only 4/4 real, <=2/4 frozen, max 8s per generation; this is not a game or policy test.
+      - name: Test compact temporal cue
+        env:
+          OMP_NUM_THREADS: '4'
+          MKL_NUM_THREADS: '4'
+          HF_HUB_DISABLE_TELEMETRY: '1'
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+          python -m pip install --quiet torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --quiet transformers==5.20.2 pillow huggingface_hub
+          cat > gga57.py <<'PY'
+          import os, re, sys, json, time
+          from PIL import Image, ImageDraw
+          from pathlib import Path
+          
+          def frame(x,y):
+              im=Image.new('RGB',(256,128),'#161b22')
+              ImageDraw.Draw(im).ellipse((x-16,y-16,x+16,y+16),fill='#68e4fc')
+              return im
+          
+          def decode(s):
+              p=s.strip().lower().rstrip('.')
+              return p if p in {'left','right'} else None
+          
+          if sys.argv[1]=='test':
+              assert [decode(x) for x in ['Left.','right','Left or right','left left','']] == ['left','right',None,None,None]
+              assert frame(40,42).getpixel((40,42)) == (104,228,252)
+              assert frame(40,42).getpixel((216,42)) == (22,27,34)
+              raise SystemExit(0)
+          
+          import torch
+          from huggingface_hub import snapshot_download
+          from transformers import AutoProcessor, AutoModelForImageTextToText
+          REV='4cde9d208e19519c36917aa170fffc7e381aa0ad'
+          path=snapshot_download('HuggingFaceTB/SmolVLM2-500M-Video-Instruct',revision=REV,ignore_patterns=['onnx/*'])
+          assert Path(path).name==REV
+          p=AutoProcessor.from_pretrained(path,local_files_only=True,trust_remote_code=False)
+          model=AutoModelForImageTextToText.from_pretrained(path,local_files_only=True,trust_remote_code=False,torch_dtype=torch.float32).eval()
+          torch.set_num_threads(4)
+          seen=[]
+          for y,start in [(42,40),(86,202),(86,54),(42,216)]:
+              for ordered in (y==42,y!=42):
+                  images=[frame(start,y),frame(128,y)] if ordered else [frame(128,y),frame(128,y)]
+                  prompt=p.apply_chat_template([{'role':'user','content':[{'type':'image'},{'type':'image'},{'type':'text','text':'Compare the cyan disk position in image 1 to image 2. Which way did it move? Reply with one word: left or right.'}]}],add_generation_prompt=True,tokenize=False)
+                  inputs=p(text=prompt,images=images,return_tensors='pt')
+                  t=time.monotonic()
+                  with torch.inference_mode():
+                      ids=model.generate(**inputs,do_sample=False,max_new_tokens=8)
+                  dt=round(time.monotonic()-t,3)
+                  ans=decode(p.batch_decode(ids[:,inputs['input_ids'].shape[1]:],skip_special_tokens=True)[0])
+                  row=dict(y=y,start=start,ordered=ordered,valid=ans is not None,hit=ans==('right' if start<128 else 'left'),seconds=dt)
+                  print('GGA57 '+json.dumps(row),flush=True)
+                  seen.append(row)
+          a=[x for x in seen if x['ordered']]
+          b=[x for x in seen if not x['ordered']]
+          s=dict(actual_hits=sum(x['hit'] for x in a),frozen_hits=sum(x['hit'] for x in b),max_seconds=max(x['seconds'] for x in seen))
+          s['advance']=s['actual_hits']==4 and s['frozen_hits']<=2 and s['max_seconds']<=8
+          print('GGA57_SUMMARY '+json.dumps(s),flush=True)
+          PY
+          python gga57.py test
+          timeout --kill-after=5s 7m python -u gga57.py live
