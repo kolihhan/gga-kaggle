@@ -1,0 +1,349 @@
+name: GGA-59 distractor retry and GGA-10 timing probe
+# Controlled offline HTML/JS arena with static and dynamic distractors.
+# Compares visual change-detection actor with vs without generic miss-retry under identical seed/cadence/budget.
+# Also logs GGA-10 monotonic stage timings (observe, policy, tool, total: p50/p95, over_200ms).
+# No competition data, hidden games, GPU, token, or submission.
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/exp-gga59-distractor-retry-timing.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  experiment:
+    runs-on: ubuntu-24.04
+    if: github.run_number == 1 && github.run_attempt == 1
+    timeout-minutes: 12
+    steps:
+      - name: Guard all repository runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            for repo in kolihhan/gga-kaggle kolihhan/name-kaggle; do
+              ids=$(gh api --paginate "repos/$repo/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+              for id in $ids; do if [ "$repo" != "$GITHUB_REPOSITORY" ] || [ "$id" != "$GITHUB_RUN_ID" ]; then exit 23; fi; done
+              echo "$repo $state other runs=0"
+            done
+          done
+      - name: Run paired distractor retry and stage timing probe
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+          python -m pip install --quiet playwright==1.51.0 pillow==11.1.0
+          python -m playwright install chromium
+          cat > gga59.py <<'PY'
+          import io
+          import json
+          import math
+          import re
+          import sys
+          import time
+          from collections import deque
+          from pathlib import Path
+          from PIL import Image, ImageDraw
+
+          ARENA_HTML = """<!doctype html>
+          <html>
+          <head><meta charset="utf-8"><style>
+          body { margin: 0; background: #111; font-family: sans-serif; color: #eee; }
+          #arena { position: relative; width: 640px; height: 400px; background: #1d2228; overflow: hidden; cursor: crosshair; }
+          .static-d { position: absolute; width: 44px; height: 44px; background: #3b4450; border-radius: 6px; pointer-events: none; }
+          .dyn-d { position: absolute; width: 30px; height: 30px; background: #4a5568; border-radius: 50%; pointer-events: none; }
+          #target { position: absolute; width: 42px; height: 42px; background: #f59e0b; border-radius: 50%; display: none; }
+          #hud { padding: 8px 12px; font-size: 16px; }
+          </style></head>
+          <body>
+          <div id="hud">Status: <span id="status">READY</span> | Score: <span id="score">0</span> | Hits: <span id="hits">0</span> / <span id="total">10</span></div>
+          <div id="arena">
+            <div class="static-d" style="left:60px;top:60px"></div>
+            <div class="static-d" style="left:520px;top:70px"></div>
+            <div class="static-d" style="left:90px;top:290px"></div>
+            <div class="static-d" style="left:500px;top:280px"></div>
+            <div class="dyn-d" id="d0" style="left:150px;top:150px"></div>
+            <div class="dyn-d" id="d1" style="left:420px;top:210px"></div>
+            <div id="target"></div>
+          </div>
+          <script>
+          const arena = document.getElementById('arena');
+          const target = document.getElementById('target');
+          const d0 = document.getElementById('d0');
+          const d1 = document.getElementById('d1');
+          const statusEl = document.getElementById('status');
+          const scoreEl = document.getElementById('score');
+          const hitsEl = document.getElementById('hits');
+          let score = 0, hits = 0, spawned = 0, active = false, done = false, roundTimer = null;
+          const MAX_ROUNDS = 10;
+
+          function moveDistractors() {
+            if (done) return;
+            const x0 = Math.floor(40 + Math.random() * 540);
+            const y0 = Math.floor(40 + Math.random() * 300);
+            const x1 = Math.floor(40 + Math.random() * 540);
+            const y1 = Math.floor(40 + Math.random() * 300);
+            d0.style.left = x0 + 'px'; d0.style.top = y0 + 'px';
+            d1.style.left = x1 + 'px'; d1.style.top = y1 + 'px';
+          }
+
+          function finish() {
+            done = true; active = false;
+            target.style.display = 'none';
+            if (roundTimer) clearTimeout(roundTimer);
+            statusEl.textContent = 'DONE';
+          }
+
+          function nextRound() {
+            if (spawned >= MAX_ROUNDS) { finish(); return; }
+            spawned += 1;
+            moveDistractors();
+            const tx = Math.floor(50 + Math.random() * 520);
+            const ty = Math.floor(50 + Math.random() * 280);
+            target.style.left = tx + 'px';
+            target.style.top = ty + 'px';
+            target.style.display = 'block';
+            active = true;
+            roundTimer = setTimeout(() => {
+              active = false;
+              target.style.display = 'none';
+              setTimeout(nextRound, 250);
+            }, 1100);
+          }
+
+          target.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (!active || done) return;
+            active = false;
+            target.style.display = 'none';
+            if (roundTimer) clearTimeout(roundTimer);
+            hits += 1;
+            score += 1000;
+            scoreEl.textContent = String(score);
+            hitsEl.textContent = String(hits);
+            setTimeout(nextRound, 220);
+          });
+
+          arena.addEventListener('click', () => {
+            if (done) return;
+            if (statusEl.textContent === 'READY') {
+              statusEl.textContent = 'PLAYING';
+              setTimeout(nextRound, 200);
+            }
+          });
+          </script>
+          </body></html>
+          """
+
+          STAGES = ("observe", "policy", "tool", "total")
+
+
+          def read_final(text):
+              m = re.search(r"Status:\s*DONE\s*\|\s*Score:\s*(-?\d+)\s*\|\s*Hits:\s*(\d+)\s*/\s*(\d+)", text, re.I)
+              return tuple(map(int, m.groups())) if m else None
+
+
+          def small(im):
+              return im.convert("RGB").resize((128, 80), Image.Resampling.BOX)
+
+
+          def mask(a, b, thr=28):
+              return [max(abs(x - y) for x, y in zip(p, q)) >= thr for p, q in zip(a.getdata(), b.getdata())]
+
+
+          def proposal(background, current):
+              a, b = small(background), small(current)
+              w, h = b.size
+              active = set(i for i, x in enumerate(mask(a, b)) if x)
+              comps = []
+              while active:
+                  k = active.pop()
+                  comp = [k]
+                  queue = deque([k])
+                  while queue:
+                      j = queue.popleft()
+                      x, y = j % w, j // w
+                      for nx, ny in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)):
+                          z = ny * w + nx
+                          if 0 <= nx < w and 0 <= ny < h and z in active:
+                              active.remove(z)
+                              queue.append(z)
+                              comp.append(z)
+                  if len(comp) >= 6:
+                      comps.append(comp)
+              if not comps:
+                  return []
+              comps.sort(key=len, reverse=True)
+              pts = []
+              for comp in comps[:3]:
+                  cx = sum(j % w for j in comp) / len(comp)
+                  cy = sum(j // w for j in comp) / len(comp)
+                  k = min(comp, key=lambda j: ((j % w - cx) ** 2 + (j // w - cy) ** 2, j))
+                  pts.append(((k % w + 0.5) / w, (k // w + 0.5) / h))
+              return pts
+
+
+          def pct(values, p):
+              if not values:
+                  return 0.0
+              xs = sorted(values)
+              idx = min(len(xs) - 1, max(0, int(math.ceil(p * len(xs))) - 1))
+              return round(float(xs[idx]), 3)
+
+
+          def summarize_timing(rows):
+              n = len(rows)
+              out = {
+                  "count": n,
+                  "over_200ms": sum(1 for r in rows if r[3] > 200.0),
+              }
+              for i, name in enumerate(STAGES):
+                  col = [r[i] for r in rows]
+                  out[name] = {"p50_ms": pct(col, 0.50), "p95_ms": pct(col, 0.95)}
+              return out
+
+
+          def validate_timing(timing, turns):
+              if not isinstance(timing, dict) or set(timing) != {"count", "over_200ms", *STAGES}:
+                  return False
+              if type(timing["count"]) is not int or timing["count"] != turns:
+                  return False
+              if type(timing["over_200ms"]) is not int or not 0 <= timing["over_200ms"] <= turns:
+                  return False
+              for s in STAGES:
+                  d = timing[s]
+                  if not isinstance(d, dict) or set(d) != {"p50_ms", "p95_ms"}:
+                      return False
+                  a, b = d["p50_ms"], d["p95_ms"]
+                  if not all(type(v) in (int, float) and 0 <= v <= 3_600_000 and math.isfinite(v) for v in (a, b)) or a > b:
+                      return False
+              return True
+
+
+          def select_point(pts, arm, attempt_idx):
+              if not pts:
+                  return None
+              if arm == "no_retry":
+                  return pts[0]
+              return pts[attempt_idx % len(pts)]
+
+
+          def tests():
+              bg = Image.new("RGB", (640, 400), (29, 34, 40))
+              cur = bg.copy()
+              d = ImageDraw.Draw(cur)
+              d.rectangle((200, 120, 250, 170), fill=(245, 158, 11))
+              d.rectangle((450, 220, 480, 250), fill=(74, 85, 104))
+              pts = proposal(bg, cur)
+              assert len(pts) == 2
+              assert 0.30 < pts[0][0] < 0.42 and 0.28 < pts[0][1] < 0.45
+              assert select_point(pts, "no_retry", 1) == pts[0]
+              assert select_point(pts, "generic_retry", 1) == pts[1]
+              assert proposal(bg, bg) == []
+              assert read_final("Status: DONE | Score: 3000 | Hits: 3 / 10") == (3000, 3, 10)
+              assert read_final("Status: PLAYING | Score: 1000 | Hits: 1 / 10") is None
+              t = summarize_timing([(10.0, 2.0, 5.0, 17.0), (20.0, 3.0, 8.0, 220.0)])
+              assert t["count"] == 2 and t["over_200ms"] == 1
+              assert validate_timing(t, 2)
+              assert not validate_timing({**t, "count": True}, 2)
+
+
+          def run_live():
+              arena_path = Path("arena.html").resolve()
+              arena_path.write_text(ARENA_HTML, encoding="utf-8")
+              from playwright.sync_api import sync_playwright
+
+              def run_ep(browser, seed, arm):
+                  ctx = browser.new_context(viewport={"width": 700, "height": 480}, device_scale_factor=1)
+                  ctx.route("http**/*", lambda r: r.abort())
+                  ctx.add_init_script(f"{{let s={seed};Math.random=()=>{{s=(1664525*s+1013904223)>>>0;return s/4294967296;}};}}")
+                  page = ctx.new_page()
+                  page.goto(arena_path.as_uri(), wait_until="load", timeout=10000)
+                  arena = page.locator("#arena")
+                  hud = page.locator("#hud")
+                  bounds = arena.bounding_box()
+                  assert bounds and bounds["width"] > 0 and bounds["height"] > 0
+                  background = Image.open(io.BytesIO(page.screenshot(clip=bounds, timeout=3000))).convert("RGB")
+                  page.mouse.click(bounds["x"] + bounds["width"] * 0.5, bounds["y"] + bounds["height"] * 0.5)
+                  start = time.monotonic()
+                  next_tick = start
+                  acts = 0
+                  turns = 0
+                  final = None
+                  attempt_idx = 0
+                  stage_rows = []
+                  while time.monotonic() - start < 24:
+                      final = read_final(hud.inner_text(timeout=2000))
+                      if final is not None:
+                          break
+                      t0 = time.monotonic()
+                      cur = Image.open(io.BytesIO(page.screenshot(clip=bounds, timeout=3000))).convert("RGB")
+                      t1 = time.monotonic()
+                      pts = proposal(background, cur)
+                      t2 = time.monotonic()
+                      if arm in ("no_retry", "generic_retry") and acts < 10 and pts:
+                          pt = select_point(pts, arm, attempt_idx)
+                          page.mouse.click(bounds["x"] + pt[0] * bounds["width"], bounds["y"] + pt[1] * bounds["height"])
+                          acts += 1
+                          if arm == "generic_retry":
+                              after_click = Image.open(io.BytesIO(page.screenshot(clip=bounds, timeout=3000))).convert("RGB")
+                              diff = sum(mask(small(cur), small(after_click))) / (128 * 80)
+                              if diff < 0.002:
+                                  attempt_idx += 1
+                              else:
+                                  attempt_idx = 0
+                      t3 = time.monotonic()
+                      turns += 1
+                      stage_rows.append(((t1 - t0) * 1000, (t2 - t1) * 1000, (t3 - t2) * 1000, (t3 - t0) * 1000))
+                      next_tick += 0.15
+                      if next_tick > time.monotonic():
+                          time.sleep(next_tick - time.monotonic())
+                  timing = summarize_timing(stage_rows)
+                  assert validate_timing(timing, turns)
+                  assert final is not None and 0 <= final[1] <= final[2] == 10
+                  row = {
+                      "seed": seed,
+                      "arm": arm,
+                      "final": final,
+                      "clicks": acts,
+                      "turns": turns,
+                      "seconds": round(time.monotonic() - start, 3),
+                      "timing": timing,
+                  }
+                  ctx.close()
+                  print("GGA59 " + json.dumps(row), flush=True)
+                  return row
+
+              with sync_playwright() as p:
+                  browser = p.chromium.launch(headless=True)
+                  zero = run_ep(browser, 17, "no_op")
+                  assert zero["final"] == (0, 0, 10) and zero["clicks"] == 0
+                  rows = []
+                  for seed in (17, 93, 141):
+                      order = ("no_retry", "generic_retry") if seed % 2 == 1 else ("generic_retry", "no_retry")
+                      for arm in order:
+                          rows.append(run_ep(browser, seed, arm))
+                  browser.close()
+
+              pairs = []
+              for seed in (17, 93, 141):
+                  a = next(r for r in rows if r["seed"] == seed and r["arm"] == "no_retry")
+                  b = next(r for r in rows if r["seed"] == seed and r["arm"] == "generic_retry")
+                  pairs.append({
+                      "seed": seed,
+                      "score_delta": b["final"][0] - a["final"][0],
+                      "hit_delta": b["final"][1] - a["final"][1],
+                      "p95_delta_ms": round(b["timing"]["total"]["p95_ms"] - a["timing"]["total"]["p95_ms"], 3),
+                  })
+              advance = all(z["score_delta"] > 0 and z["hit_delta"] > 0 for z in pairs)
+              print("GGA59_SUMMARY " + json.dumps({"no_op": zero, "pairs": pairs, "advance": advance}), flush=True)
+
+
+          tests()
+          if sys.argv[1] == "test":
+              print("GGA59_TESTS_OK")
+              raise SystemExit(0)
+          run_live()
+          PY
+          python gga59.py test
+          timeout --kill-after=5s 220s python -u gga59.py live
