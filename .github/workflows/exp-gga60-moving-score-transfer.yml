@@ -1,0 +1,147 @@
+name: GGA-60 public moving-object transfer
+# External public MIT game; evaluator only reads terminal score. No competition data, hidden games, GPU, token, or submission.
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/exp-gga60-moving-score-transfer.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  experiment:
+    runs-on: ubuntu-24.04
+    if: github.run_number == 1 && github.run_attempt == 1
+    timeout-minutes: 12
+    steps:
+      - name: Guard all repository runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            for repo in kolihhan/gga-kaggle kolihhan/name-kaggle; do
+              ids=$(gh api --paginate "repos/$repo/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+              for id in $ids; do if [ "$repo" != "$GITHUB_REPOSITORY" ] || [ "$id" != "$GITHUB_RUN_ID" ]; then exit 23; fi; done
+              echo "$repo $state other runs=0"
+            done
+          done
+      - name: Verify public fixture and compare temporal visual selection
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+          python -m pip install --quiet playwright==1.51.0 pillow==11.1.0
+          python -m playwright install chromium
+          curl -fLsS --max-time 45 'https://codeload.github.com/YasirAwan4831/star-game-arcade-pro/tar.gz/a387c98a286c36a89beb16b6b5ad5640a7d30792' -o fixture.tgz
+          tar -xzf fixture.tgz --no-same-owner
+          root=star-game-arcade-pro-a387c98a286c36a89beb16b6b5ad5640a7d30792
+          test "$(git hash-object "$root/LICENSE")" = "5c43dd3014542d621aa8900be35e1de23456e471"
+          grep -q 'Permission is hereby granted' "$root/LICENSE"
+          test "$(git hash-object "$root/index.html")" = "715933cdf0c92ca93a73e2d0c9889f558e272026"
+          test "$(git hash-object "$root/app.js")" = "eeccf17f08e6367973a10f66ff1c084841dccfe2"
+          test "$(git hash-object "$root/style.css")" = "56a9aa607b13145e35e4013719eb9fb06f0ab603"
+          cat > gga60.py <<'PY'
+          import io, json, random, time, sys
+          from collections import deque
+          from pathlib import Path
+          from PIL import Image, ImageDraw
+          
+          def small(im):
+              return im.convert("RGB").resize((125,75), Image.Resampling.BOX)
+          
+          def changed(a,b):
+              return [max(abs(x-y) for x,y in zip(p,q)) >= 28 for p,q in zip(a.getdata(),b.getdata())]
+          
+          def proposal(prev,cur):
+              a,b=small(prev),small(cur)
+              w,h=b.size
+              delta=changed(a,b)
+              if sum(delta)/(w*h)<.001: return None
+              active={i for i,x in enumerate(delta) if x}
+              largest=[]
+              while active:
+                  k=min(active);active.remove(k)
+                  comp=[k];q=deque([k])
+                  while q:
+                      j=q.popleft();x,y=j%w,j//w
+                      for nx,ny in ((x-1,y),(x+1,y),(x,y-1),(x,y+1)):
+                          z=ny*w+nx
+                          if 0<=nx<w and 0<=ny<h and z in active:
+                              active.remove(z);q.append(z);comp.append(z)
+                  if len(comp)>len(largest): largest=comp
+              if len(largest)<8:return None
+              cx=sum(j%w for j in largest)/len(largest)
+              cy=sum(j//w for j in largest)/len(largest)
+              k=min(largest,key=lambda j:((j%w-cx)**2+(j//w-cy)**2,j))
+              return (k%w+.5)/w,(k//w+.5)/h
+          
+          def tests():
+              a=Image.new("RGB",(500,300),"black"); b=a.copy()
+              ImageDraw.Draw(b).rectangle((280,100,320,140),fill="white")
+              x,y=proposal(a,b)
+              assert .55<x<.65 and .32<y<.48 and proposal(a,a) is None
+              print("GGA60_TEST_OK",flush=True)
+          tests()
+          if sys.argv[1]=="test": raise SystemExit(0)
+          from playwright.sync_api import sync_playwright
+          root=Path(sys.argv[2]).resolve()
+          
+          def run(browser,seed,arm):
+              ctx=browser.new_context(viewport={"width":900,"height":700},device_scale_factor=1)
+              try:
+                  ctx.route("http**/*",lambda r:r.abort())
+                  ctx.add_init_script(f"{{let s={seed};Math.random=()=>{{s=(1664525*s+1013904223)>>>0;return s/4294967296;}};}}")
+                  page=ctx.new_page()
+                  page.goto((root/"index.html").as_uri(),wait_until="load",timeout=12000)
+                  page.locator("#startBtn").click(timeout=8000)
+                  stage=page.locator("#gameArea")
+                  stage.wait_for(state="visible",timeout=8000)
+                  page.locator("#countdownOverlay").wait_for(state="visible",timeout=5000)
+                  page.locator("#countdownOverlay").wait_for(state="hidden",timeout=7500)
+                  bounds=stage.bounding_box()
+                  assert bounds and bounds["width"]>100 and bounds["height"]>100
+                  def snap():
+                      return Image.open(io.BytesIO(page.screenshot(clip=bounds,timeout=3000))).convert("RGB")
+                  prev=snap();rng=random.Random(seed+10000);start=time.monotonic();next_tick=start
+                  clicks=events=0;lat=[];final=None;reason=None
+                  while time.monotonic()-start<48:
+                      if page.locator("#gameOverScreen.active").is_visible():
+                          final=int(page.locator("#finalScore").inner_text(timeout=3000))
+                          label=page.locator("#gameOverTitle").inner_text(timeout=3000).upper()
+                          reason="lives" if "LIVES" in label else "time" if "TIME" in label else "unknown"
+                          break
+                      cur=snap();t=time.monotonic();point=proposal(prev,cur);prev=cur
+                      if point is not None:
+                          events+=1
+                          if arm in ("random","center") and clicks<18:
+                              x,y=point if arm=="center" else (rng.random(),rng.random())
+                              page.mouse.click(bounds["x"]+x*bounds["width"],bounds["y"]+y*bounds["height"])
+                              clicks+=1
+                      lat.append((time.monotonic()-t)*1000)
+                      next_tick+=.2
+                      if next_tick>time.monotonic():time.sleep(next_tick-time.monotonic())
+                  row={"seed":seed,"arm":arm,"score":final,"terminal":reason,"clicks":clicks,"events":events,"seconds":round(time.monotonic()-start,3),
+                       "mean_decision_ms":round(sum(lat)/max(1,len(lat)),3)}
+                  print("GGA60 "+json.dumps(row),flush=True)
+                  assert final is not None and final>=0 and reason in ("time","lives") and clicks<=18, "invalid terminal scorer"
+                  return row
+              finally:ctx.close()
+          
+          with sync_playwright() as p:
+              browser=p.chromium.launch(headless=True)
+              no_op=run(browser,23,"no_op")
+              assert no_op["score"]==0 and no_op["terminal"]=="time" and no_op["clicks"]==0,"no-op calibration failed"
+              rows=[]
+              for seed in (23,79):
+                  for arm in (("random","center") if seed==23 else ("center","random")):rows.append(run(browser,seed,arm))
+              browser.close()
+          pairs=[]
+          for seed in (23,79):
+              a=next(r for r in rows if r["seed"]==seed and r["arm"]=="random")
+              b=next(r for r in rows if r["seed"]==seed and r["arm"]=="center")
+              pairs.append({"seed":seed,"score_delta":b["score"]-a["score"],"additional_death":a["terminal"]=="time" and b["terminal"]=="lives","control_clicks":a["clicks"],"treatment_clicks":b["clicks"]})
+          advance=all(r["score_delta"]>0 and not r["additional_death"] for r in pairs)
+          print("GGA60_SUMMARY "+json.dumps({"pairs":pairs,"advance":advance}),flush=True)
+          PY
+          python -m py_compile gga60.py
+          python gga60.py test
+          timeout --kill-after=5s 285s python -u gga60.py live "$root"
