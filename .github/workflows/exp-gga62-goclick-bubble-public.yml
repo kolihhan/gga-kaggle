@@ -1,0 +1,191 @@
+name: GGA-62 GoClick on independent public Bubble Game
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/exp-gga62-goclick-bubble-public.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: gga-research-single
+  cancel-in-progress: false
+jobs:
+  grounding:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Both repositories in-flight guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            for repo in kolihhan/name-kaggle kolihhan/gga-kaggle; do
+              ids=$(gh api --paginate "repos/$repo/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+              for id in $ids; do test "$repo" = "$GITHUB_REPOSITORY" && test "$id" = "$GITHUB_RUN_ID"; done
+              echo "$repo $state other runs=0"
+            done
+          done
+      - name: Install pinned CPU dependencies without credentials
+        run: |
+          set -eu
+          python -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu torch==2.5.1 torchvision==0.20.1
+          python -m pip install --quiet transformers==4.45.0 timm==1.0.11 einops==0.8.0 pillow==11.0.0 safetensors==0.4.5 huggingface_hub==0.26.2
+      - name: Fetch exact public model safe files only
+        env:
+          HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+        run: |
+          set -eu
+          python - <<'PY'
+          from huggingface_hub import HfApi,snapshot_download
+          from pathlib import Path
+          import json
+          repo="HongxinLi/GoClick-Base"
+          rev="05633a495f9d2ce823372d0c7fd9b0b4bb67c6fa"
+          info=HfApi().model_info(repo,revision=rev,token=False)
+          assert info.sha==rev and info.card_data.license=="mit", "revision/license changed"
+          path=snapshot_download(repo,revision=rev,token=False,allow_patterns=["*.json","*.py","model.safetensors","README.md"],ignore_patterns=["trainer_state.json"])
+          p=Path(path)
+          assert (p/"model.safetensors").stat().st_size>900_000_000
+          assert not any(x.suffix in (".bin",".pt",".pth",".pkl") for x in p.iterdir())
+          cfg=json.loads((p/"config.json").read_text())
+          assert cfg["model_type"]=="florence2"
+          source=(p/"processing_florence2.py").read_text()
+          assert "range(1000)" in source and "dequantize" in source
+          print("MODEL_REV="+rev, "safe_bytes="+str((p/"model.safetensors").stat().st_size), "coordinate_bins=1000",flush=True)
+          with open("model_path.txt","w") as out:out.write(path)
+          PY
+      - name: Prepare pinned public game without credentials or install hooks
+        run: |
+          set -eu
+          git clone --quiet https://github.com/neuralsorcerer/bubble-game.git bubble
+          cd bubble
+          git checkout --quiet 0dde2fe016036bc08662b81b933386e305768439
+          test "$(git rev-parse HEAD)" = "0dde2fe016036bc08662b81b933386e305768439"
+          grep -q 'MIT License' LICENSE
+          test "$(git hash-object package-lock.json)" = "14d4cbeb875ee7d19b0c0b0ee3c32bc17f5bd806"
+          node --version
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
+          cd ..
+          python -m pip install --quiet playwright==1.51.0
+          python -m playwright install chromium
+          cat > gga62.py <<'PY'
+          import os,re,time,json,hashlib,io
+          from PIL import Image
+          from playwright.sync_api import sync_playwright
+          import torch
+          from transformers import AutoProcessor,AutoModelForCausalLM
+          
+          def parse(text):
+              a=re.findall(r"<loc_(\d+)>,\s*<loc_(\d+)>",text)
+              if len(a)!=1 or len(re.findall(r"<loc_\d+>",text))!=2:return None
+              x,y=map(int,a[0]);return (x,y) if 0<=x<1000 and 0<=y<1000 else None
+          
+          def verify_parser():
+              assert parse("<loc_12>,<loc_999>")==(12,999)
+              assert parse("<loc_1000>,<loc_3>") is None
+              assert parse("<loc_1>,<loc_2><loc_3>") is None
+          verify_parser()
+          torch.set_num_threads(2);torch.set_num_interop_threads(1)
+          path=os.environ["GOCLICK_PATH"]
+          proc=AutoProcessor.from_pretrained(path,trust_remote_code=True,local_files_only=True)
+          model=AutoModelForCausalLM.from_pretrained(path,trust_remote_code=True,use_safetensors=True,local_files_only=True,torch_dtype=torch.float32,attn_implementation="eager").eval()
+          
+          def ground(png,goal):
+              im=Image.open(io.BytesIO(png)).convert("RGB")
+              assert im.size==(1000,1000)
+              t=time.monotonic()
+              inputs=proc(images=im,text=f"Where is a colored bubble button labeled {goal}? (Output the center coordinates of the target)",return_tensors="pt",do_resize=True)
+              with torch.inference_mode():
+                  out=model.generate(**inputs,do_sample=False,max_new_tokens=16,use_cache=True)
+              result=parse(proc.tokenizer.batch_decode(out,skip_special_tokens=False)[0])
+              return result,time.monotonic()-t
+          
+          def episode(browser,seed,arm):
+              ctx=browser.new_context(viewport={"width":1000,"height":1000},device_scale_factor=1,reduced_motion="reduce",service_workers="block")
+              ctx.route("**/*",lambda r:r.continue_() if r.request.url.startswith("http://127.0.0.1:8765/") else r.abort())
+              ctx.add_init_script(f"""(() => {{ let state={seed}; Math.random=()=>{{state=(1664525*state+1013904223)>>>0;return state/4294967296;}}; window.__seedForEval=(x)=>{{state=x;}}; }})()""")
+              page=ctx.new_page()
+              page.goto("http://127.0.0.1:8765/",wait_until="domcontentloaded",timeout=20000)
+              page.get_by_role("button",name=re.compile("^Rush")).click(timeout=10000)
+              page.get_by_role("button",name=re.compile("^Easy")).click(timeout=10000)
+              page.evaluate("(seed)=>window.__seedForEval(seed)",seed)
+              page.get_by_role("button",name=re.compile("^Play Rush")).click(timeout=10000)
+              hud=page.locator('[aria-label^="Pop the number "]')
+              hud.wait_for(timeout=10000); page.locator("button[data-bubble]").first.wait_for(timeout=10000)
+              start=time.monotonic();page.mouse.move(999,999)
+              def visible_goal_and_labels():
+                  goal=int(hud.get_attribute("aria-label").split()[-1])
+                  labels=page.locator("button[data-bubble]").evaluate_all("els=>els.map(x=>x.innerText.trim())")
+                  return goal,labels
+              first_goal,first_labels=visible_goal_and_labels()
+              assert len(first_labels)>=30 and str(first_goal) in first_labels
+              board_hash=hashlib.sha256(json.dumps([first_goal,first_labels]).encode()).hexdigest()
+              rows=[]
+              if arm!="noop":
+                  # Four fixed 8-second slots. Harness supplies visible target text as a
+                  # planner-goal proxy, not hidden state or coordinates; actor sees only
+                  # screenshot + label. Counterfactual goal is another visible label.
+                  for i in range(4):
+                      slot=start+i*8.0+0.5
+                      time.sleep(max(0,slot-time.monotonic()))
+                      assert hud.count()==1,"unexpected early terminal"
+                      target,labels=visible_goal_and_labels()
+                      alt=next((int(x) for x in labels if x.isdigit() and int(x)!=target),None)
+                      assert alt is not None
+                      cue=target if arm=="correct" else alt
+                      png=page.screenshot(animations="disabled")
+                      point,lat=ground(png,cue)
+                      assert lat<=7.0,"inference exceeded fixed slot"
+                      # Same decision deadlines in both arms; no click on invalid output.
+                      due=slot+7.5
+                      assert time.monotonic()<=due,"end-to-end slot expired"
+                      time.sleep(max(0,due-time.monotonic()))
+                      before=target; hits_before=0
+                      # Evaluator only, never fed to model: DOM hit-testing reports which
+                      # visible element the generated coordinate actually selects.
+                      clicked=None
+                      if point is not None:
+                          clicked=page.evaluate("([x,y])=>document.elementFromPoint(x,y)?.closest('button[data-bubble]')?.innerText.trim()??null",list(point))
+                          page.mouse.click(*point)
+                          page.mouse.move(999,999)
+                      after=int(hud.get_attribute("aria-label").split()[-1]) if hud.count()==1 else None
+                      row={"action":i,"valid":point is not None,"cue_is_target":cue==before,"hit_target_label":clicked==str(before),"hit_cue":clicked==str(cue),"target_changed":after!=before,"seconds":round(lat,3)}
+                      rows.append(row);print("GGA62_ACTION "+json.dumps({"seed":seed,"arm":arm,**row}),flush=True)
+              terminal=page.get_by_role("heading",name=re.compile("^(Nice run!|New best!)$"))
+              terminal.wait_for(timeout=90000)
+              score=int(page.locator("h1 + p").inner_text().replace(",","").strip())
+              elapsed=round(time.monotonic()-start,3)
+              result={"seed":seed,"arm":arm,"score":score,"board_hash":board_hash,"attempts":len(rows),"valid":sum(r["valid"] for r in rows),"hit_target":sum(r["hit_target_label"] for r in rows),"hit_cue":sum(r["hit_cue"] for r in rows),"elapsed":elapsed,"max_inference_seconds":max((r["seconds"] for r in rows),default=0)}
+              print("GGA62_EPISODE "+json.dumps(result),flush=True)
+              ctx.close();return result
+          with sync_playwright() as pw:
+              browser=pw.chromium.launch(headless=True,args=["--disable-background-timer-throttling","--disable-renderer-backgrounding"])
+              noop=episode(browser,17,"noop");assert noop["score"]==0
+              results=[]
+              for seed,arms in [(17,("wrong","correct")),(93,("correct","wrong"))]:
+                  pair=[episode(browser,seed,arm) for arm in arms]
+                  assert pair[0]["board_hash"]==pair[1]["board_hash"],"initial paired board mismatch"
+                  correct=next(x for x in pair if x["arm"]=="correct")
+                  wrong=next(x for x in pair if x["arm"]=="wrong")
+                  results.append({"seed":seed,"score_delta":correct["score"]-wrong["score"],"correct":correct,"wrong":wrong})
+              browser.close()
+          print("GGA62_RESULT "+json.dumps({"noop":noop,"pairs":results,"advance":all(x["score_delta"]>0 and x["correct"]["hit_target"]>=2 for x in results)}),flush=True)
+          PY
+          python -m py_compile gga62.py
+      - name: Execute paired public game with offline model and localhost only
+        env:
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+          HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+          CUDA_VISIBLE_DEVICES: ''
+        run: |
+          set -eu
+          export GOCLICK_PATH="$(cat model_path.txt)"
+          python -m http.server 8765 --bind 127.0.0.1 --directory bubble/dist > /tmp/gga62-server.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" || true' EXIT
+          for i in 1 2 3 4 5; do curl -fsS http://127.0.0.1:8765/ >/dev/null && break; sleep 1; done
+          timeout 420 python -u gga62.py
