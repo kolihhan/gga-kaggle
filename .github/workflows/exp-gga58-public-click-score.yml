@@ -1,0 +1,157 @@
+name: GGA-58 public click score fixture
+# External public MIT game; evaluator only reads terminal score. No competition data, hidden games, GPU, token, or submission.
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/exp-gga58-public-click-score.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  experiment:
+    runs-on: ubuntu-24.04
+    if: github.run_number == 1 && github.run_attempt == 1
+    timeout-minutes: 12
+    steps:
+      - name: Guard all repository runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            for repo in kolihhan/gga-kaggle kolihhan/name-kaggle; do
+              ids=$(gh api --paginate "repos/$repo/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+              for id in $ids; do if [ "$repo" != "$GITHUB_REPOSITORY" ] || [ "$id" != "$GITHUB_RUN_ID" ]; then exit 23; fi; done
+              echo "$repo $state other runs=0"
+            done
+          done
+      - name: Qualify terminal score and compare screenshot target selection
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+          python -m pip install --quiet playwright==1.51.0 pillow==11.1.0
+          python -m playwright install chromium
+          curl -fLsS --max-time 45 'https://codeload.github.com/christopherscott/whackamole/tar.gz/259d44105ea4e2c41eb8d642158ec2e598cf5abe' -o fixture.tgz
+          tar -xzf fixture.tgz --no-same-owner
+          root=whackamole-259d44105ea4e2c41eb8d642158ec2e598cf5abe
+          test -f "$root/LICENSE"
+          grep -q 'Permission is hereby granted' "$root/LICENSE"
+          cat > gga58.py <<'PY'
+          import io, json, math, random, re, sys, time
+          from collections import deque
+          from pathlib import Path
+          from PIL import Image, ImageDraw
+          
+          def read_final(text):
+              m=re.search(r'Final Score:\s*(-?\d+)\s+Moles:\s*(\d+)\s*/\s*(\d+)',text,re.I)
+              return tuple(map(int,m.groups())) if m else None
+          
+          def small(im):
+              return im.convert('RGB').resize((125,75),Image.Resampling.BOX)
+          
+          def mask(a,b):
+              return [max(abs(x-y) for x,y in zip(p,q))>=28 for p,q in zip(a.getdata(),b.getdata())]
+          
+          def proposal(background,current):
+              a,b=small(background),small(current)
+              w,h=b.size
+              active=set(i for i,x in enumerate(mask(a,b)) if x)
+              largest=[]
+              while active:
+                  k=active.pop()
+                  comp=[k]
+                  queue=deque([k])
+                  while queue:
+                      j=queue.popleft()
+                      x,y=j%w,j//w
+                      for nx,ny in ((x-1,y),(x+1,y),(x,y-1),(x,y+1)):
+                          z=ny*w+nx
+                          if 0<=nx<w and 0<=ny<h and z in active:
+                              active.remove(z);queue.append(z);comp.append(z)
+                  if len(comp)>len(largest):
+                      largest=comp
+              if len(largest)<8:return None
+              # The nearest actual changed pixel to the centroid avoids holes.
+              cx=sum(j%w for j in largest)/len(largest)
+              cy=sum(j//w for j in largest)/len(largest)
+              k=min(largest,key=lambda j:((j%w-cx)**2+(j//w-cy)**2,j))
+              return ((k%w+.5)/w,(k//w+.5)/h)
+          
+          def tests():
+              im=Image.new('RGB',(500,300),'black')
+              curr=im.copy()
+              ImageDraw.Draw(curr).rectangle((280,100,320,140),fill='white')
+              x,y=proposal(im,curr)
+              assert .55<x<.65 and .32<y<.48
+              assert proposal(im,im) is None
+              assert read_final('Final Score: 123\nMoles: 2 / 10')==(123,2,10)
+              assert read_final('points: 0\nMoles: 1 / 10') is None
+          
+          tests()
+          if sys.argv[1]=='test': raise SystemExit(0)
+          from playwright.sync_api import sync_playwright
+          root=Path(sys.argv[2]).resolve()
+          
+          def run(browser,seed,arm):
+              ctx=browser.new_context(viewport={'width':800,'height':600},device_scale_factor=1)
+              ctx.route('http**/*',lambda r:r.abort())
+              ctx.add_init_script(f"{{let s={seed};Math.random=()=>{{s=(1664525*s+1013904223)>>>0;return s/4294967296;}};}}")
+              page=ctx.new_page()
+              page.goto((root/'index.html').as_uri(),wait_until='load',timeout=10000)
+              stage=page.locator('#wam-game')
+              board=page.locator('.wam-scoreboard')
+              page.locator('.wam-startScreen').click(timeout=5000)
+              bounds=stage.bounding_box()
+              assert bounds and bounds['width']>0 and bounds['height']>0
+              def snap():
+                  return Image.open(io.BytesIO(page.screenshot(clip=bounds,timeout=3000))).convert('RGB')
+              start=time.monotonic()
+              background=snap()
+              prev=background
+              rng=random.Random(seed+10000)
+              acts=0; events=0; final=None; decision_ms=[]
+              # fixed time cap, 150ms observation cadence, <=10 clicks. Score is read only by evaluator.
+              next_tick=start
+              while time.monotonic()-start<29:
+                  final=read_final(board.inner_text(timeout=2000))
+                  if final is not None:break
+                  cur=snap()
+                  t=time.monotonic()
+                  change=sum(mask(small(prev),small(cur)))/(125*75)
+                  point=proposal(background,cur) if change>=.001 else None
+                  prev=cur
+                  if point is not None:
+                      events+=1
+                      if arm in ('random','center') and acts<10:
+                          x,y=point if arm=='center' else (rng.random(),rng.random())
+                          page.mouse.click(bounds['x']+x*bounds['width'],bounds['y']+y*bounds['height'])
+                          acts+=1
+                  decision_ms.append((time.monotonic()-t)*1000)
+                  next_tick+=.15
+                  if next_tick>time.monotonic(): time.sleep(next_tick-time.monotonic())
+              # evaluator calibration is not a policy. No oracle access enters either arm.
+              row={'seed':seed,'arm':arm,'final':final,'clicks':acts,'events':events,'seconds':round(time.monotonic()-start,3),'mean_decision_ms':round(sum(decision_ms)/max(1,len(decision_ms)),3)}
+              ctx.close()
+              print('GGA58 '+json.dumps(row),flush=True)
+              assert final is not None and 0<=final[1]<=final[2]==10, 'terminal scorer unavailable or invalid'
+              return row
+          
+          with sync_playwright() as p:
+              browser=p.chromium.launch(headless=True)
+              zero=run(browser,17,'no_op')
+              assert zero['final']==(0,0,10) and zero['clicks']==0,'baseline scorer invalid'
+              rows=[]
+              for seed in (17,93):
+                  order=('random','center') if seed==17 else ('center','random')
+                  for arm in order: rows.append(run(browser,seed,arm))
+              browser.close()
+          pairs=[]
+          for seed in (17,93):
+              r=next(x for x in rows if x['seed']==seed and x['arm']=='random')
+              c=next(x for x in rows if x['seed']==seed and x['arm']=='center')
+              pairs.append({'seed':seed,'score_delta':c['final'][0]-r['final'][0],'hit_delta':c['final'][1]-r['final'][1]})
+          advance=all(z['score_delta']>0 and z['hit_delta']>0 for z in pairs)
+          print('GGA58_SUMMARY '+json.dumps({'no_op':zero,'pairs':pairs,'advance':advance}),flush=True)
+          PY
+          python gga58.py test
+          timeout --kill-after=5s 200s python -u gga58.py live "$root"
