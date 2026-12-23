@@ -1,0 +1,284 @@
+# GGA81: independent MIT Balloon Pop, measured observation-to-decision processing age.
+# Paired latest visual match vs constant-velocity forecast. Six fixed seeds, same visible frames.
+# Exact anchor identity and real native score, no official/hidden/game-specific policy claim.
+name: GGA81 multi-balloon measured-age forecast
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/exp-gga81-multiballoon-measured-age.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: gga-research-single
+  cancel-in-progress: false
+jobs:
+  grounding:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Both repositories in-flight guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending requested; do
+            for repo in kolihhan/name-kaggle kolihhan/gga-kaggle; do
+              ids=$(gh api --paginate "repos/$repo/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+              for id in $ids; do test "$repo" = "$GITHUB_REPOSITORY" && test "$id" = "$GITHUB_RUN_ID"; done
+              echo "$repo $state other runs=0"
+            done
+          done
+      - name: Install trusted client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Read-only official ledger and free allowance
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          python - <<'PY'
+          from kaggle import api
+          from datetime import datetime, timezone, timedelta
+          import subprocess,json,csv,io,re,time
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelSessionStatusRequest
+          terminal={'complete','completed','succeeded','success','error','failed','cancelled','canceled'}
+          allrefs=set()
+          for competition in ('name-that-llm','generalist-gaming-agent'):
+              refs=set(); tokens=set(); page=None
+              for _ in range(12):
+                  rs=api.kernels_list_with_response(mine=True,competition=competition,page_token=page,page_size=50)
+                  assert rs is not None
+                  for e in rs.kernels or []:
+                      d=json.loads(e.to_json())
+                      ref=str(d.get('ref') or getattr(e,'ref','') or '').strip().lower()
+                      ref=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',ref).strip('/')
+                      if not ref: ref=str(d.get('authorSlug') or d.get('userName') or '').lower()+'/'+str(d.get('slug') or d.get('kernelSlug') or '').lower()
+                      assert re.fullmatch(r'kolihhan/[a-z0-9_.-]+',ref) and '..' not in ref
+                      refs.add(ref)
+                  page=rs.next_page_token
+                  if not page: break
+                  assert page not in tokens
+                  tokens.add(page)
+              else: raise RuntimeError('catalog not exhausted')
+              assert refs
+              def state(ref):
+                  request=ApiGetKernelSessionStatusRequest()
+                  request.user_name,request.kernel_slug=ref.split('/')
+                  with api.build_kaggle_client() as client:
+                      return client.kernels.kernels_api_client.get_kernel_session_status(request).status.name.lower()
+              states=[]
+              for ref in sorted(refs):
+                  states.append(state(ref))
+                  time.sleep(0.25)
+              print('census='+json.dumps({'competition':competition,'checked':len(refs),'terminal':sum(s in terminal for s in states)}),flush=True)
+              assert all(s in terminal for s in states),'inflight or unknown no launch'
+              allrefs|=refs
+          def cli(*args):
+              p=subprocess.run(["kaggle",*args],capture_output=True,text=True,timeout=60)
+              if p.returncode: raise RuntimeError("read_only_cli_failed")
+              return p.stdout
+          def parse(s):
+              d=datetime.fromisoformat(s.replace("Z","+00:00"))
+              return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+          try:
+              now=datetime.now(timezone.utc);myt=timezone(timedelta(hours=8))
+              raw=cli("competitions","submissions","generalist-gaming-agent","-v","-q")
+              assert "ref," in raw,"missing ledger header"
+              ledger=list(csv.DictReader(io.StringIO(raw[raw.index("ref,"):])))
+              print("ledger_rows="+str(len(ledger)),flush=True)
+              prior=[r for r in ledger if r.get("ref")=="59900039"]
+              assert len(prior)==1,"missing exact receipt"
+              print("official_original="+json.dumps({k:prior[0].get(k) for k in ("ref","status","publicScore")}))
+              print("official_today_ids="+json.dumps([r["ref"] for r in ledger if parse(r["date"]).astimezone(myt).date()==now.astimezone(myt).date()]))
+              raw=cli("quota","--format","json")
+              for pos,ch in enumerate(raw):
+                  if ch!="[":continue
+                  try: rows=json.JSONDecoder().raw_decode(raw[pos:])[0]
+                  except ValueError:continue
+                  g=[r for r in rows if isinstance(r,dict) and r.get("resource")=="GPU"]
+                  if len(g)==1:break
+              else:raise RuntimeError("quota JSON missing")
+              assert len(g)==1 and g[0].get("refreshAt")
+              q=api.quota_view().gpu_quota
+              remain=(q.total_time_allowed-q.time_used).total_seconds()/60
+              reserve=q.time_reserved.total_seconds()/60 if hasattr(q,"time_reserved") else None
+              assert q.is_pay_to_scale_enabled is False and reserve==0, 'unknown or occupied quota'
+              reset=parse(g[0]["refreshAt"]); days=max(1,(reset.astimezone(myt).date()-now.astimezone(myt).date()).days)
+              print("quota="+json.dumps(dict(free_remaining_min=round(remain,3),reserved_min=reserve,paid_scaling=q.is_pay_to_scale_enabled,reset=reset.isoformat(),day_limit_min=round(remain/days,3))))
+          except Exception as e:
+              print("ledger_or_quota_unknown="+type(e).__name__);raise SystemExit(2)
+          PY
+      - name: Install pinned CPU dependencies without credentials
+        run: |
+          set -eu
+          python -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu torch==2.5.1 torchvision==0.20.1
+          python -m pip install --quiet transformers==4.45.0 timm==1.0.11 einops==0.8.0 pillow==11.0.0 safetensors==0.4.5 huggingface_hub==0.26.2
+      - name: Fetch exact public model safe files only
+        env:
+          HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+          HF_HUB_DOWNLOAD_TIMEOUT: '90'
+          HF_HUB_ETAG_TIMEOUT: '30'
+        run: |
+          set -eu
+          python - <<'PY'
+          from huggingface_hub import HfApi,snapshot_download
+          from pathlib import Path
+          import json
+          repo="HongxinLi/GoClick-Base"
+          rev="05633a495f9d2ce823372d0c7fd9b0b4bb67c6fa"
+          info=HfApi().model_info(repo,revision=rev,token=False)
+          assert info.sha==rev and info.card_data.license=="mit", "revision/license changed"
+          path=snapshot_download(repo,revision=rev,token=False,allow_patterns=["*.json","*.py","model.safetensors","README.md"],ignore_patterns=["trainer_state.json"],max_workers=2)
+          p=Path(path)
+          assert (p/"model.safetensors").stat().st_size==1083916964
+          assert not any(x.suffix in (".bin",".pt",".pth",".pkl") for x in p.iterdir())
+          cfg=json.loads((p/"config.json").read_text())
+          assert cfg["model_type"]=="florence2"
+          source=(p/"processing_florence2.py").read_text()
+          assert "range(1000)" in source and "dequantize" in source
+          print("MODEL_REV="+rev, "safe_bytes="+str((p/"model.safetensors").stat().st_size), "coordinate_bins=1000",flush=True)
+          with open("model_path.txt","w") as out:out.write(path)
+          PY
+      - name: Prepare independent public game and paired evaluation
+        run: |
+          set -eu
+          git clone --quiet https://github.com/rvgpl/tiny-games.git tiny
+          git -C tiny checkout --quiet 166a76366a8b8690f5e49c212f16685be7adb24d
+          test "$(git -C tiny rev-parse HEAD)" = "166a76366a8b8690f5e49c212f16685be7adb24d"
+          grep -q 'MIT License' tiny/LICENSE
+          python -m pip install --quiet playwright==1.51.0 opencv-python-headless==4.11.0.86 numpy==1.26.4
+          python -m playwright install chromium
+          cat > gga81.py <<'PY'
+          import os,re,time,json,io,hashlib
+          import cv2,numpy as np,torch
+          from PIL import Image
+          from playwright.sync_api import sync_playwright
+          from transformers import AutoProcessor,AutoModelForCausalLM
+          torch.set_num_threads(2);torch.set_num_interop_threads(1)
+          path=os.environ["GOCLICK_PATH"]
+          proc=AutoProcessor.from_pretrained(path,trust_remote_code=True,local_files_only=True)
+          model=AutoModelForCausalLM.from_pretrained(path,trust_remote_code=True,use_safetensors=True,local_files_only=True,torch_dtype=torch.float32,attn_implementation="eager").eval()
+          def ground(png):
+              im=Image.open(io.BytesIO(png)).convert("RGB")
+              t=time.monotonic()
+              inputs=proc(images=im,text="Where is a balloon in the play area? (Output the center coordinates of the target)",return_tensors="pt",do_resize=True)
+              with torch.inference_mode():
+                  out=model.generate(**inputs,do_sample=False,max_new_tokens=16,use_cache=True)
+              s=proc.tokenizer.batch_decode(out,skip_special_tokens=False)[0]
+              a=re.findall(r"<loc_(\d+)>,\s*<loc_(\d+)>",s)
+              point=tuple(map(int,a[0])) if len(a)==1 and len(re.findall(r"<loc_\d+>",s))==2 else None
+              if point is not None and not all(0<=v<1000 for v in point):point=None
+              return point,time.monotonic()-t
+          def rgb(png):
+              return np.asarray(Image.open(io.BytesIO(png)).convert("RGB"))
+          def track(old,new,point):
+              x,y=point;r=48
+              if not (r<=x<old.shape[1]-r and r<=y<old.shape[0]-r):return None,0.0,0.0
+              template=old[y-r:y+r,x-r:x+r]
+              if float(template.std(axis=(0,1)).mean())<8:return None,0.0,0.0
+              scores=cv2.matchTemplate(new,template,cv2.TM_CCOEFF_NORMED)
+              _,v,_,(u,w)=cv2.minMaxLoc(scores)
+              scores[max(0,w-r):w+r+1,max(0,u-r):u+r+1]=-1
+              second=float(scores.max())
+              if v<.85 or v-second<.03:return None,float(v),second
+              return (u+r,w+r),float(v),second
+          import math
+          # Evaluator only: deterministic timers, seeded RNG, and identical CSS timeline.
+          # Never expose DOM or timer state to the actor; source/game scoring is unmodified.
+          def new_scene(browser,seed):
+              ctx=browser.new_context(viewport={"width":1000,"height":1000},device_scale_factor=1,service_workers="block")
+              ctx.route("**/*",lambda r:r.continue_() if r.request.url.startswith("http://127.0.0.1:8765/") else r.abort())
+              ctx.add_init_script("""(() => {
+                  let x=SEED>>>0,t=0,id=0,serial=0; const timers=new Map(),born=new WeakMap(),ident=new WeakMap();
+                  Math.random=()=>{x=(Math.imul(x,1664525)+1013904223)>>>0;return x/4294967296;};
+                  const add=(fn,delay,repeat,args)=>{let n=++id,d=Math.max(1,Number(delay)||0);timers.set(n,{fn,args,at:t+d,d:repeat?d:0});return n;};
+                  window.setTimeout=(f,d,...a)=>add(f,d,false,a);window.setInterval=(f,d,...a)=>add(f,d,true,a);
+                  window.clearTimeout=window.clearInterval=(n)=>timers.delete(n);
+                  const append=Node.prototype.appendChild;
+                  Node.prototype.appendChild=function(el){born.set(el,t);ident.set(el,++serial);return append.call(this,el);};
+                  window.__advance=(dt)=>{const end=t+dt;let n=0;for(;;){let next=[...timers].filter(([i,v])=>v.at<=end).sort((a,b)=>a[1].at-b[1].at||a[0]-b[0])[0];if(!next)break;if(++n>10000)throw Error('timer cap');let [i,v]=next;t=v.at;if(v.d)v.at+=v.d;else timers.delete(i);v.fn(...v.args);}t=end;
+                    for(const anim of document.getAnimations()){const target=anim.effect.target;anim.pause();anim.currentTime=t-(born.get(target)??0);}
+                  };
+                  window.__identity=(pt)=>{if(!pt)return null;let e=document.elementFromPoint(pt[0],pt[1]);let b=e?.closest('.balloon');return b?ident.get(b):null;};
+              })();""".replace("SEED",str(seed)))
+              p=ctx.new_page();p.goto("http://127.0.0.1:8765/games/balloon-pop/",wait_until="load",timeout=15000)
+              advance(p,4200)
+              assert int(p.locator("#scoreNum").inner_text())==0
+              return ctx,p,p.screenshot()
+          def advance(p,ms):
+              p.evaluate("(n)=>window.__advance(n)",int(ms))
+          def equal(a,b):return np.array_equal(rgb(a)[70:942],rgb(b)[70:942])
+          def paired(p,q):
+              a=p.screenshot();b=q.screenshot()
+              if not equal(a,b):raise RuntimeError("visible frame mismatch")
+              return a
+          def ident(p,xy):
+              return p.evaluate("(xy)=>window.__identity(xy)",list(xy) if xy is not None else None)
+          def score(p):return int(p.locator("#scoreNum").inner_text())
+          with sync_playwright() as pw:
+              browser=pw.chromium.launch(headless=True,args=["--mute-audio","--disable-background-timer-throttling"])
+              rows=[]
+              for seed in (101,206,309,412,517,623):
+                  a,p,old=new_scene(browser,seed);b,q,old2=new_scene(browser,seed)
+                  if not equal(old,old2):raise RuntimeError("initial mismatch")
+                  pt,infer=ground(old)
+                  if infer>10:raise RuntimeError("inference cap")
+                  original=ident(p,pt)
+                  assert original==ident(q,pt)
+                  for page in (p,q):advance(page,round(infer*1000))
+                  prev=paired(p,q)
+                  for page in (p,q):advance(page,100)
+                  # Same processing age for both arms; measured wall of shared screenshot plus two tracks.
+                  start=time.monotonic()
+                  recent=paired(p,q)
+                  t=time.monotonic()
+                  prior=track(rgb(old),rgb(prev),pt)[0] if pt else None
+                  latest=track(rgb(old),rgb(recent),pt)[0] if pt else None
+                  track_ms=(time.monotonic()-t)*1000
+                  age=max(1,math.ceil((time.monotonic()-start)*1000))
+                  forecast=None
+                  if prior is not None and latest is not None:
+                      forecast=tuple(round(latest[j]+age/100*(latest[j]-prior[j])) for j in (0,1))
+                      if not all(0<=v<1000 for v in forecast):forecast=None
+                  cand=forecast if forecast is not None else latest
+                  for page in (p,q):advance(page,age)
+                  paired(p,q)
+                  intended=[ident(p,latest),ident(q,cand)]
+                  dispatch=[]
+                  for page,xy in ((p,latest),(q,cand)):
+                      t=time.monotonic()
+                      if xy:page.mouse.click(*xy)
+                      dispatch.append(round((time.monotonic()-t)*1000,3))
+                  scores=[score(p),score(q)]
+                  assert all(x in (0,1) for x in scores)
+                  hit=[int(original is not None and o==original and s==1) for o,s in zip(intended,scores)]
+                  wrong=[s-h for s,h in zip(scores,hit)]
+                  row=dict(seed=seed,grounded=original is not None,forecast=forecast is not None,age_ms=age,track_ms=round(track_ms,3),infer_ms=round(infer*1000),dispatch_call_ms=dispatch,scores=scores,exact=hit,wrong=wrong)
+                  print("GGA81_PAIR "+json.dumps(row),flush=True);rows.append(row)
+                  a.close();b.close()
+              browser.close()
+          rescues=sum(r["exact"][1]>r["exact"][0] for r in rows)
+          regressions=sum(r["exact"][1]<r["exact"][0] for r in rows)
+          c,t=[sum(r["exact"][i] for r in rows) for i in (0,1)]
+          wrong=[sum(r["wrong"][i] for r in rows) for i in (0,1)]
+          scores=[sum(r["scores"][i] for r in rows) for i in (0,1)]
+          gate=sum(r["grounded"] and r["forecast"] for r in rows)>=4 and rescues>=2 and regressions==0 and wrong[1]<=wrong[0] and max(r["track_ms"] for r in rows)<200
+          print("GGA81_RESULT "+json.dumps(dict(n=len(rows),exact=[c,t],scores=scores,wrong=wrong,rescues=rescues,regressions=regressions,advance=gate)),flush=True)
+          PY
+          python -m py_compile gga81.py
+      - name: Execute learned-anchor experiment offline
+        env:
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+          HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+          CUDA_VISIBLE_DEVICES: ''
+        run: |
+          set -eu
+          export GOCLICK_PATH="$(cat model_path.txt)"
+          python -m http.server 8765 --bind 127.0.0.1 --directory tiny >/tmp/gga81-server.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" || true' EXIT
+          for i in $(seq 1 10); do curl -fsS http://127.0.0.1:8765/games/balloon-pop/ >/dev/null && break; sleep 1; done
+          timeout 240 python -u gga81.py
