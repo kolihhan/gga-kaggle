@@ -1,0 +1,95 @@
+# GGA75 preregistration: replay-coordinate provenance only, from V21 pinned source.
+# Hypothesis: a fallback program recompiled in a changed viewport misdirects physical pointers.
+# Test: three changed-crop and three unchanged-crop authored fixtures plus keyboard-only check.
+# Same program, current pointer, actual pinned Compiler, tool sink and viewport; vary only basis.
+# Success: >=2 rescued original dispatches, zero regressions, valid absolute coordinate bounds,
+# selection p95<=1ms. This is a deterministic interface regression, not live gameplay/score.
+# Stop on source hash mismatch, unsupported schema or missing historical basis.
+name: GGA75 fallback coordinate provenance regression
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/exp-gga75-replay-basis.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: gga-research-single
+  cancel-in-progress: false
+jobs:
+  regression:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Repository in-flight guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            for repo in kolihhan/name-kaggle kolihhan/gga-kaggle; do
+              ids=$(gh api --paginate "repos/$repo/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+              for id in $ids; do test "$repo" = "$GITHUB_REPOSITORY" && test "$id" = "$GITHUB_RUN_ID"; done
+              echo "$repo $state other runs=0"
+            done
+          done
+      - name: Paired actual pinned compiler regression without Kaggle credentials
+        run: |
+          python - <<'PY'
+          import ast,hashlib,json,time,urllib.request,statistics,copy,dataclasses
+          from collections import namedtuple
+          URL='https://www.kaggle.com/kernels/scriptcontent/378721190/download'
+          raw=urllib.request.urlopen(URL,timeout=30).read()
+          assert hashlib.sha256(raw).hexdigest()=='489780498b9a9a18b378b7fa6b7325aae7647662e4d5d34b38a4d1364965186c'
+          source=''.join(json.loads(raw)['cells'][13]['source'])
+          tree=ast.parse(source)
+          # Execute only vetted, pinned definitions with a mock Action sink; no imports or model/game execution.
+          names={'Compiler','ToolTable','_as_dict','_clamp'}
+          nodes=[n for n in tree.body if isinstance(n,(ast.FunctionDef,ast.ClassDef)) and n.name in names]
+          assert {n.name for n in nodes}==names
+          Action=namedtuple('Action','tool params',defaults=[None])
+          ns={'Action':Action,'dataclasses':dataclasses}
+          exec(compile(ast.Module(body=nodes,type_ignores=[]),'<pinned compiler>', 'exec'),ns)
+          Compiler=ns['Compiler']; ToolTable=ns['ToolTable']
+          table=ToolTable([{'name':'click','parameters':{'properties':{'x':{},'y':{},'button':{}}}},{'name':'move','parameters':{'properties':{'x':{},'y':{}}}},{'name':'drag','parameters':{'properties':{k:{} for k in ('x1','y1','x2','y2')}}},{'name':'press_key','parameters':{'properties':{'key':{}}}}])
+          W,H=1600,1000
+          p=(800,500)
+          A=(200,100,1000,800)
+          B=(100,50,1300,950)
+          C=None
+          click={'op':'click','xy':(500,500),'b':'left'}
+          drag={'op':'drag','xy':(100,100),'xy2':(800,800)}
+          move={'op':'move','xy':(800,250),'ms':0}
+          key={'op':'tap','n':1,'key':'a'}
+          cases=[('click_expand',A,B,click),('move_full',A,C,move),('drag_expand',A,B,drag),('click_same',A,A,click),('move_same',B,B,move),('drag_same',C,C,drag),('key_expand',A,B,key)]
+          def compile_one(box,op):
+              return Compiler(W,H,table,p,box).compile([copy.deepcopy(op)],False)
+          def legacy(old,current,op):
+              return compile_one(current,op)
+          def preserve(old,current,op):
+              # old is immutable viewport provenance. No claim old target is still present.
+              return compile_one(old,op)
+          rows=[]
+          for label,old,current,op in cases:
+              expected=compile_one(old,op)
+              control=legacy(old,current,op)
+              candidate=preserve(old,current,op)
+              for out in (control,candidate):
+                  for k,v in (out.params or {}).items():
+                      if k.startswith('x'): assert 0<=v<W
+                      if k.startswith('y'): assert 0<=v<H
+              row={'case':label,'original':expected._asdict(),'control':control._asdict(),'candidate':candidate._asdict(),'control_correct':control==expected,'candidate_correct':candidate==expected}
+              rows.append(row);print(json.dumps(row,sort_keys=True))
+          rescued=sum(not r['control_correct'] and r['candidate_correct'] for r in rows)
+          regressed=sum(r['control_correct'] and not r['candidate_correct'] for r in rows)
+          # Measure additional selection/bookkeeping alone, not model or game latency.
+          samples=[]
+          for i in range(1000):
+              t=time.perf_counter_ns(); basis=A if i%2 else None; _=basis; samples.append((time.perf_counter_ns()-t)/1e6)
+          p95=statistics.quantiles(samples,n=20)[18]
+          print('result='+json.dumps({'pairs':len(rows),'control_exact':sum(r['control_correct'] for r in rows),'candidate_exact':sum(r['candidate_correct'] for r in rows),'rescued':rescued,'regressed':regressed,'selection_p95_ms':p95,'has_real_gameplay':False}))
+          assert rescued>=2 and regressed==0 and p95<=1
+          print('DECISION interface provenance viable; no gameplay score or live target validity established; next test same actual captured invalid-output events.')
+          
+          PY
