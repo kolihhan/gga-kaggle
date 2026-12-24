@@ -1,0 +1,211 @@
+# GGA87B: same preregistered six public real-game pairs; runner change only.
+# Actual MIT game, same seed and virtual clock, no-op pointer click vs skip.
+# >=4/6 matched pairs with motion-derived false-good; score and frames must match.
+# Stop if any invalid blank click, nonidentical observation, or timeout.
+# No native write, GPU, submission, training, hidden data, or game-specific actor.
+name: GGA87B public causal replay diagnostic
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/exp-gga87b-causal-replay.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: gga-research-single
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Both repositories whole-run guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for repo in name-kaggle gga-kaggle; do
+            for phase in queued in_progress waiting pending requested; do
+              ids=$(gh api --paginate "repos/kolihhan/$repo/actions/runs?status=$phase&per_page=100" --jq '.workflow_runs[].id')
+              for id in $ids; do test "$repo" = gga-kaggle && test "$id" = "$GITHUB_RUN_ID"; done
+              echo "$repo $phase other runs=0"
+            done
+          done
+      - name: Install trusted pinned client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Read-only paced census and quota
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          cat > /tmp/gga87-census.py <<'PY'
+          import csv,io,json,math,re,subprocess,time
+          from datetime import datetime,timezone
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelSessionStatusRequest
+          def cli(*args):
+              r=subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=24)
+              if r.returncode!=0:
+                  # Do not emit CLI output; it could contain credential or private paths.
+                  diagnostic=r.stderr+" "+r.stdout
+                  code=re.search(r"\b(401|403|404|429|500|502|503|504)\b",diagnostic)
+                  print("READ_FAILURE command="+str(args[0])+" http="+(code.group(1) if code else "unknown"),flush=True)
+                  raise RuntimeError("owned CLI query failed; no native write")
+              return r.stdout.strip()
+          terminal={'complete','completed','succeeded','success','error','failed','cancelled','canceled'}
+          allrefs=set()
+          for competition in ('name-that-llm','generalist-gaming-agent'):
+              refs=set(); tokens=set(); page=None
+              for _ in range(12):
+                  rs=api.kernels_list_with_response(mine=True,competition=competition,page_token=page,page_size=50)
+                  assert rs is not None
+                  for e in rs.kernels or []:
+                      d=json.loads(e.to_json())
+                      ref=str(d.get('ref') or getattr(e,'ref','') or '').strip().lower()
+                      ref=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',ref).strip('/')
+                      if not ref: ref=str(d.get('authorSlug') or d.get('userName') or '').lower()+'/'+str(d.get('slug') or d.get('kernelSlug') or '').lower()
+                      assert re.fullmatch(r'kolihhan/[a-z0-9_.-]+',ref) and '..' not in ref
+                      refs.add(ref)
+                  page=rs.next_page_token
+                  if not page: break
+                  assert page not in tokens
+                  tokens.add(page)
+              else: raise RuntimeError('catalog not exhausted')
+              assert refs
+              def state(ref):
+                  request=ApiGetKernelSessionStatusRequest()
+                  request.user_name,request.kernel_slug=ref.split('/')
+                  with api.build_kaggle_client() as client:
+                      return client.kernels.kernels_api_client.get_kernel_session_status(request).status.name.lower()
+              states=[]
+              for ref in sorted(refs):
+                  states.append(state(ref))
+                  time.sleep(2)
+              print('census='+json.dumps({'competition':competition,'checked':len(refs),'terminal':sum(s in terminal for s in states)}),flush=True)
+              assert all(s in terminal for s in states),'inflight or unknown no launch'
+              allrefs|=refs
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False and q.time_reserved is not None
+          assert q.time_reserved.total_seconds()==0,'shared GPU reserved; no launch'
+          raw=cli('quota','--format','json')
+          for pos,ch in enumerate(raw):
+              if ch!='[': continue
+              try: resources=json.JSONDecoder().raw_decode(raw[pos:])[0]
+              except ValueError: continue
+              g=[x for x in resources if isinstance(x,dict) and x.get('resource')=='GPU']
+              if len(g)==1: break
+          else: raise RuntimeError('quota refresh unknown')
+          now=datetime.now(timezone.utc); reset=datetime.fromisoformat(g[0]['refreshAt']); remaining=(q.total_time_allowed-q.time_used).total_seconds()/60
+          day=remaining/max(1,math.ceil((reset-now).total_seconds()/86400))
+          assert reset>now and remaining>=0 and day>=0 and math.isfinite(day),'free quota unknown'
+          print('prelaunch_budget='+json.dumps(dict(remaining_min=remaining,reset=reset.isoformat(),daily_share_min=day,max_wall_min=0,max_gpu_device_min=0,paid_scaling=False,reserved_min=0)),flush=True)
+          raw=cli('competitions','submissions','generalist-gaming-agent','-v','-q')
+          ledger=list(csv.DictReader(io.StringIO(raw[raw.index('ref,'):])))
+          known=[r for r in ledger if r.get('ref')=='59900039']; assert len(known)==1 and str(known[0].get('status','')).endswith('COMPLETE')
+          print('official_59900039=COMPLETE public='+str(known[0].get('publicScore')),flush=True)
+          PY
+          python -u - <<'PY'
+          import runpy
+          try: runpy.run_path('/tmp/gga87-census.py',run_name='__main__')
+          except Exception as exc:
+              status=getattr(getattr(exc,'response',None),'status_code',None)
+              print('FAIL_CLOSED type='+type(exc).__name__+' http='+str(status if isinstance(status,int) else 'unknown'),flush=True)
+              raise SystemExit(2)
+          PY
+          rm -f /tmp/gga87-census.py
+      - name: Fetch public pinned source and CPU-only dependencies
+        run: |
+          set -eu
+          git clone --quiet https://github.com/rvgpl/tiny-games.git /tmp/gga87-tiny
+          git -C /tmp/gga87-tiny checkout --quiet 166a76366a8b8690f5e49c212f16685be7adb24d
+          test "$(git -C /tmp/gga87-tiny rev-parse HEAD)" = 166a76366a8b8690f5e49c212f16685be7adb24d
+          grep -q 'MIT License' /tmp/gga87-tiny/LICENSE
+          curl -fLsS --max-time 45 https://www.kaggle.com/kernels/scriptcontent/378721190/download -o /tmp/gga-v21-public.ipynb
+          echo '489780498b9a9a18b378b7fa6b7325aae7647662e4d5d34b38a4d1364965186c  /tmp/gga-v21-public.ipynb' | sha256sum -c -
+          python -m pip install --quiet numpy==1.26.4 pillow==11.0.0 playwright==1.51.0
+          python -m playwright install --with-deps chromium
+      - name: Run six bounded public matched pairs
+        run: |
+          set -eu
+          cat > /tmp/gga87.py <<'PY'
+          # Preregister: actual unmodified public MIT balloon game, six fresh seeds and 6x500ms.
+          # Same seeds, controlled clock, visible frames, click fixed outside any balloon vs skip.
+          # If >=4/6 pairs have >=1 exact equal frames yet original motion gate marks click useful, reject causal inference.
+          # Second mechanism: original _last_good may renew itself on repeated no-op; separately quantify consecutive replay count.
+          # No model, artificial malformed output, no new GGA policy or score claim.
+          import ast,io,hashlib,json,time,types
+          from pathlib import Path
+          from collections import deque
+          import numpy as np
+          from PIL import Image
+          from playwright.sync_api import sync_playwright
+          assert hashlib.sha256(Path('/tmp/gga-v21-public.ipynb').read_bytes()).hexdigest()=='489780498b9a9a18b378b7fa6b7325aae7647662e4d5d34b38a4d1364965186c'
+          source=ast.parse(''.join(json.loads(Path('/tmp/gga-v21-public.ipynb').read_text())['cells'][13]['source']))
+          fn=next(x for x in source.body if isinstance(x,ast.FunctionDef) and x.name=='_small')
+          agent=next(x for x in source.body if isinstance(x,ast.ClassDef) and any(isinstance(y,ast.FunctionDef) and y.name=='_last_good' for y in x.body))
+          last=next(x for x in agent.body if isinstance(x,ast.FunctionDef) and x.name=='_last_good')
+          g={'np':np,'Image':Image,'FROZEN_EPS':.004}
+          exec(compile(ast.Module(body=[fn,last],type_ignores=[]),'<exact source>','exec'),g)
+          small,last_good=g['_small'],g['_last_good']
+          clock="""(() => {
+          let x=SEED>>>0,t=0,id=0; const timers=new Map(),born=new WeakMap();
+          Math.random=()=>{x=(Math.imul(x,1664525)+1013904223)>>>0;return x/4294967296;};
+          const add=(fn,delay,repeat,args)=>{let n=++id,d=Math.max(1,Number(delay)||0);timers.set(n,{fn,args,at:t+d,d:repeat?d:0});return n;};
+          window.setTimeout=(f,d,...a)=>add(f,d,false,a);window.setInterval=(f,d,...a)=>add(f,d,true,a);
+          window.clearTimeout=window.clearInterval=(n)=>timers.delete(n);
+          const append=Node.prototype.appendChild;
+          Node.prototype.appendChild=function(el){born.set(el,t);return append.call(this,el);};
+          window.__advance=(dt)=>{const end=t+dt;let n=0;for(;;){let next=[...timers].filter(([i,v])=>v.at<=end).sort((a,b)=>a[1].at-b[1].at||a[0]-b[0])[0];if(!next)break;if(++n>10000)throw Error('timer cap');let [i,v]=next;t=v.at;if(v.d)v.at+=v.d;else timers.delete(i);v.fn(...v.args);}t=end;
+          for(const anim of document.getAnimations()){const target=anim.effect.target;anim.pause();anim.currentTime=t-(born.get(target)??0);}};
+          })();"""
+          def scene(browser,seed):
+           c=browser.new_context(viewport={'width':1000,'height':1000},device_scale_factor=1,service_workers='block')
+           c.route('**/*', lambda r:r.continue_() if r.request.url.startswith('http://127.0.0.1:8766/') else r.abort())
+           c.add_init_script(clock.replace('SEED',str(seed)))
+           p=c.new_page();p.set_default_timeout(8000);p.goto('http://127.0.0.1:8766/games/balloon-pop/',wait_until='load');p.evaluate('window.__advance(4200)')
+           return c,p
+          def snap(p):
+           return small(Image.open(io.BytesIO(p.screenshot(timeout=8000,animations='allow'))).convert('RGB'))
+          def score(p):return int(p.locator('#scoreNum').inner_text())
+          point=(5,500)
+          rows=[]
+          with sync_playwright() as pw:
+           b=pw.chromium.launch(headless=True,args=['--no-sandbox','--mute-audio','--disable-background-timer-throttling'])
+           for seed in (713,827,941,1055,1169,1283):
+            print('pair_start',seed,flush=True)
+            c,p=scene(b,seed);d,q=scene(b,seed)
+            a0,b0=snap(p),snap(q)
+            assert np.array_equal(a0,b0),'initial mismatch'
+            state=types.SimpleNamespace(log=deque(maxlen=8))
+            false_good=0;repeats=0;diffs=[];pair_equal=0
+            for i in range(6):
+             prior=last_good(state) if i else [{'op':'click','x':5,'y':500}]
+             if prior:
+              assert not p.evaluate('(pt)=>!!document.elementFromPoint(...pt)?.closest(".balloon")',point),'not blank'
+              p.mouse.click(*point)
+              if i:repeats+=1
+             for page in (p,q):page.evaluate('window.__advance(500)')
+             a,b2=snap(p),snap(q)
+             assert score(p)==score(q)==0
+             equal=np.array_equal(a,b2)
+             assert equal,'paired motion mismatch'
+             pair_equal+=1
+             delta=float(np.abs(a-a0).mean())
+             assert abs(delta-float(np.abs(b2-b0).mean()))<1e-8
+             diffs.append(round(delta,6))
+             state.log.append({'ops':prior,'change':delta,'active':delta})
+             if prior and delta>=.004:false_good+=1
+             a0,b0=a,b2
+            row=dict(seed=seed,paired_equal=pair_equal,score=[score(p),score(q)],false_good=false_good,repeat_count=repeats,deltas=diffs)
+            print(json.dumps(row),flush=True);rows.append(row);c.close();d.close()
+           b.close()
+          print('RESULT',json.dumps({'pairs':len(rows),'false_good_pairs':sum(r['false_good']>0 for r in rows),'full_chain_pairs':sum(r['repeat_count']==5 for r in rows),'false_good_actions':sum(r['false_good'] for r in rows),'matched_frames':sum(r['paired_equal'] for r in rows),'repeats':sum(r['repeat_count'] for r in rows),'gate':sum(r['false_good']>0 for r in rows)>=4}),flush=True)
+          PY
+          python -m py_compile /tmp/gga87.py
+          python -m http.server 8766 --bind 127.0.0.1 --directory /tmp/gga87-tiny > /tmp/gga87-http.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in 1 2 3 4 5; do curl -fsS http://127.0.0.1:8766/games/balloon-pop/ >/dev/null && break; sleep 1; done
+          timeout --kill-after=5 240 python -u /tmp/gga87.py
