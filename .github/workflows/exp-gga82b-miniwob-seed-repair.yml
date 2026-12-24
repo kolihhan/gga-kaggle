@@ -1,0 +1,270 @@
+# GGA82B: one bounded protocol repair of incomplete GGA82; prospective seed bank, exclude prior scored samples.
+# GGA82: independent MIT MiniWoB++ public tasks; stale pre-action vs fresh post-action observation.
+# Same actor, visible target text, first action, original 10s episode clock and score.
+# No hidden state in actor, no game-specific GGA code, no native writes; actual UI benchmark only.
+name: GGA82B frozen fresh seed bank
+on:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/exp-gga82b-miniwob-seed-repair.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: gga-research-single
+  cancel-in-progress: false
+jobs:
+  grounding:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Both repositories in-flight guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending requested; do
+            for repo in kolihhan/name-kaggle kolihhan/gga-kaggle; do
+              ids=$(gh api --paginate "repos/$repo/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+              for id in $ids; do test "$repo" = "$GITHUB_REPOSITORY" && test "$id" = "$GITHUB_RUN_ID"; done
+              echo "$repo $state other runs=0"
+            done
+          done
+      - name: Install trusted client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Read-only official ledger and free allowance
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          python - <<'PY'
+          from kaggle import api
+          from datetime import datetime, timezone, timedelta
+          import subprocess,json,csv,io,re,time
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelSessionStatusRequest
+          terminal={'complete','completed','succeeded','success','error','failed','cancelled','canceled'}
+          allrefs=set()
+          for competition in ('name-that-llm','generalist-gaming-agent'):
+              refs=set(); tokens=set(); page=None
+              for _ in range(12):
+                  rs=api.kernels_list_with_response(mine=True,competition=competition,page_token=page,page_size=50)
+                  assert rs is not None
+                  for e in rs.kernels or []:
+                      d=json.loads(e.to_json())
+                      ref=str(d.get('ref') or getattr(e,'ref','') or '').strip().lower()
+                      ref=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',ref).strip('/')
+                      if not ref: ref=str(d.get('authorSlug') or d.get('userName') or '').lower()+'/'+str(d.get('slug') or d.get('kernelSlug') or '').lower()
+                      assert re.fullmatch(r'kolihhan/[a-z0-9_.-]+',ref) and '..' not in ref
+                      refs.add(ref)
+                  page=rs.next_page_token
+                  if not page: break
+                  assert page not in tokens
+                  tokens.add(page)
+              else: raise RuntimeError('catalog not exhausted')
+              assert refs
+              def state(ref):
+                  request=ApiGetKernelSessionStatusRequest()
+                  request.user_name,request.kernel_slug=ref.split('/')
+                  with api.build_kaggle_client() as client:
+                      return client.kernels.kernels_api_client.get_kernel_session_status(request).status.name.lower()
+              states=[]
+              for ref in sorted(refs):
+                  states.append(state(ref))
+                  time.sleep(0.25)
+              print('census='+json.dumps({'competition':competition,'checked':len(refs),'terminal':sum(s in terminal for s in states)}),flush=True)
+              assert all(s in terminal for s in states),'inflight or unknown no launch'
+              allrefs|=refs
+          def cli(*args):
+              p=subprocess.run(["kaggle",*args],capture_output=True,text=True,timeout=60)
+              if p.returncode: raise RuntimeError("read_only_cli_failed")
+              return p.stdout
+          def parse(s):
+              d=datetime.fromisoformat(s.replace("Z","+00:00"))
+              return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+          try:
+              now=datetime.now(timezone.utc);myt=timezone(timedelta(hours=8))
+              raw=cli("competitions","submissions","generalist-gaming-agent","-v","-q")
+              assert "ref," in raw,"missing ledger header"
+              ledger=list(csv.DictReader(io.StringIO(raw[raw.index("ref,"):])))
+              print("ledger_rows="+str(len(ledger)),flush=True)
+              prior=[r for r in ledger if r.get("ref")=="59900039"]
+              assert len(prior)==1,"missing exact receipt"
+              print("official_original="+json.dumps({k:prior[0].get(k) for k in ("ref","status","publicScore")}))
+              print("official_today_ids="+json.dumps([r["ref"] for r in ledger if parse(r["date"]).astimezone(myt).date()==now.astimezone(myt).date()]))
+              raw=cli("quota","--format","json")
+              for pos,ch in enumerate(raw):
+                  if ch!="[":continue
+                  try: rows=json.JSONDecoder().raw_decode(raw[pos:])[0]
+                  except ValueError:continue
+                  g=[r for r in rows if isinstance(r,dict) and r.get("resource")=="GPU"]
+                  if len(g)==1:break
+              else:raise RuntimeError("quota JSON missing")
+              assert len(g)==1 and g[0].get("refreshAt")
+              q=api.quota_view().gpu_quota
+              remain=(q.total_time_allowed-q.time_used).total_seconds()/60
+              reserve=q.time_reserved.total_seconds()/60 if hasattr(q,"time_reserved") else None
+              assert q.is_pay_to_scale_enabled is False and reserve==0, 'unknown or occupied quota'
+              reset=parse(g[0]["refreshAt"]); days=max(1,(reset.astimezone(myt).date()-now.astimezone(myt).date()).days)
+              print("quota="+json.dumps(dict(free_remaining_min=round(remain,3),reserved_min=reserve,paid_scaling=q.is_pay_to_scale_enabled,reset=reset.isoformat(),day_limit_min=round(remain/days,3))))
+          except Exception as e:
+              print("ledger_or_quota_unknown="+type(e).__name__);raise SystemExit(2)
+          PY
+      - name: Install pinned CPU dependencies without credentials
+        run: |
+          set -eu
+          python -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu torch==2.5.1 torchvision==0.20.1
+          python -m pip install --quiet transformers==4.45.0 timm==1.0.11 einops==0.8.0 pillow==11.0.0 safetensors==0.4.5 huggingface_hub==0.26.2
+      - name: Fetch exact public model safe files only
+        env:
+          HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+          HF_HUB_DOWNLOAD_TIMEOUT: '90'
+          HF_HUB_ETAG_TIMEOUT: '30'
+        run: |
+          set -eu
+          python - <<'PY'
+          from huggingface_hub import HfApi,snapshot_download
+          from pathlib import Path
+          import json
+          repo="HongxinLi/GoClick-Base"
+          rev="05633a495f9d2ce823372d0c7fd9b0b4bb67c6fa"
+          info=HfApi().model_info(repo,revision=rev,token=False)
+          assert info.sha==rev and info.card_data.license=="mit", "revision/license changed"
+          path=snapshot_download(repo,revision=rev,token=False,allow_patterns=["*.json","*.py","model.safetensors","README.md"],ignore_patterns=["trainer_state.json"],max_workers=2)
+          p=Path(path)
+          assert (p/"model.safetensors").stat().st_size==1083916964
+          assert not any(x.suffix in (".bin",".pt",".pth",".pkl") for x in p.iterdir())
+          cfg=json.loads((p/"config.json").read_text())
+          assert cfg["model_type"]=="florence2"
+          source=(p/"processing_florence2.py").read_text()
+          assert "range(1000)" in source and "dequantize" in source
+          print("MODEL_REV="+rev, "safe_bytes="+str((p/"model.safetensors").stat().st_size), "coordinate_bins=1000",flush=True)
+          with open("model_path.txt","w") as out:out.write(path)
+          PY
+      - name: Prepare exact independent UI benchmark
+        run: |
+          set -eu
+          git clone --quiet https://github.com/Farama-Foundation/MiniWoB-plusplus.git wob
+          git -C wob checkout --quiet b128d8472480aa7df5152d87d3b4f0d5995eaa7d
+          test "$(git -C wob rev-parse HEAD)" = "b128d8472480aa7df5152d87d3b4f0d5995eaa7d"
+          grep -q 'The MIT License' wob/LICENSE
+          python -m pip install --quiet playwright==1.51.0 numpy==1.26.4
+          python -m playwright install chromium
+          cat > gga82.py <<'PY'
+          import os,re,time,json,io,hashlib,math
+          from PIL import Image
+          from playwright.sync_api import sync_playwright
+          import torch
+          from transformers import AutoProcessor,AutoModelForCausalLM
+          torch.set_num_threads(2);torch.set_num_interop_threads(1)
+          path=os.environ["GOCLICK_PATH"]
+          proc=AutoProcessor.from_pretrained(path,trust_remote_code=True,local_files_only=True)
+          model=AutoModelForCausalLM.from_pretrained(path,trust_remote_code=True,use_safetensors=True,local_files_only=True,torch_dtype=torch.float32,attn_implementation="eager").eval()
+          W,H=160,210
+          SEEDS=tuple(range(3001,3129))
+          SEQUENCE_SEEDS=(4001,4003,4007,4013)
+          def ground(png,label):
+              im=Image.open(io.BytesIO(png)).convert("RGB").resize((W*4,H*4),Image.Resampling.LANCZOS)
+              t=time.monotonic()
+              inputs=proc(images=im,text=f"Where is the control labeled {label}? (Output the center coordinates of the target)",return_tensors="pt",do_resize=True)
+              with torch.inference_mode(): out=model.generate(**inputs,do_sample=False,max_new_tokens=16,use_cache=True)
+              s=proc.tokenizer.batch_decode(out,skip_special_tokens=False)[0]
+              a=re.findall(r"<loc_(\d+)>,\s*<loc_(\d+)>",s)
+              point=tuple(map(int,a[0])) if len(a)==1 and len(re.findall(r"<loc_\d+>",s))==2 else None
+              if point is not None and all(0<=v<1000 for v in point):
+                  point=(math.floor(point[0]*W/1000),math.floor(point[1]*H/1000))
+              else:point=None
+              elapsed=time.monotonic()-t
+              if elapsed>10:raise RuntimeError("inference cap")
+              return point,elapsed
+          def capture(p):
+              return p.screenshot(clip={"x":0,"y":0,"width":W,"height":H},animations="allow")
+          def sha(png):
+              return hashlib.sha256(Image.open(io.BytesIO(png)).convert("RGB").tobytes()).hexdigest()
+          def scene(browser,task,seed):
+              ctx=browser.new_context(viewport={"width":520,"height":260},device_scale_factor=1,service_workers="block")
+              ctx.route("**/*",lambda r:r.continue_() if r.request.url.startswith("http://127.0.0.1:8765/") else r.abort())
+              # Seed source RNG only; no modification to time, rendering, reward or task.
+              ctx.add_init_script("""(()=>{let x=(SEED*2654435761)>>>0;Math.random=()=>{x=(Math.imul(x,1664525)+1013904223)>>>0;return x/4294967296}})()""".replace("SEED",str(seed)))
+              p=ctx.new_page();p.goto(f"http://127.0.0.1:8765/miniwob/html/miniwob/{task}.html",wait_until="load",timeout=15000)
+              p.locator("#sync-task-cover").click(timeout=5000)
+              assert p.evaluate("core.EPISODE_MAX_TIME")==10000
+              return ctx,p,time.monotonic()
+          def episode(browser,task,seed,fresh):
+              ctx,p,start=scene(browser,task,seed)
+              try:
+                  # Only the human-visible instruction provides subgoal text. No DOM target geometry supplied.
+                  q=p.locator("#query").inner_text()
+                  if task=="click-menu-2":
+                      m=re.search(r'item labeled "([^"]+)"',q)
+                      if not m or m.group(1) not in {"Save","Zoom In","Zoom Out"}:return {"skip":True,"query":q}
+                      labels=("Menu",m.group(1))
+                  else:
+                      assert "Click button ONE, then click button TWO." in q
+                      labels=("ONE","TWO")
+                  initial=capture(p);initial_sha=sha(initial)
+                  first,dt1=ground(initial,labels[0])
+                  if first is not None and not p.evaluate("WOB_DONE_GLOBAL"):p.mouse.click(*first)
+                  # Evaluation only. Never use action success flag for choosing actor's next prompt or point.
+                  first_ok=bool(p.evaluate("!WOB_DONE_GLOBAL && "+("$('#menu').is(':visible')" if task=="click-menu-2" else "buttonsPushed.length===1 && buttonsPushed[0]==='subbtn'")))
+                  recent=capture(p)
+                  change_sha=sha(recent)
+                  second=None;dt2=0.0;issued=False
+                  if not p.evaluate("WOB_DONE_GLOBAL"):
+                      second,dt2=ground(recent if fresh else initial,labels[1])
+                      if second is not None and not p.evaluate("WOB_DONE_GLOBAL"):p.mouse.click(*second);issued=True
+                  action_elapsed=time.monotonic()-start
+                  # Do not act after time expiry; wait for unmodified game to terminate.
+                  p.wait_for_function("WOB_DONE_GLOBAL === true",timeout=max(1000,round((12-action_elapsed)*1000)))
+                  result=p.evaluate("({raw:WOB_RAW_REWARD_GLOBAL,reward:WOB_REWARD_GLOBAL,timeout:WOB_REWARD_REASON==='timed out',done:WOB_DONE_GLOBAL})")
+                  assert result["done"] and result["raw"] in (-1,1)
+                  return dict(skip=False,initial=initial_sha,after=change_sha,query=q,first=first,first_ok=first_ok,second=second,issued=issued,infer1_ms=round(dt1*1000,3),infer2_ms=round(dt2*1000,3),action_ms=round(action_elapsed*1000,3),raw=result["raw"],reward=result["reward"],timed_out=result["timeout"])
+              finally:ctx.close()
+          with sync_playwright() as pw:
+              browser=pw.chromium.launch(headless=True,args=["--disable-background-timer-throttling","--disable-renderer-backgrounding"])
+              rows=[];skipped=0
+              for task,seeds in (("click-menu-2",SEEDS),("click-button-sequence",SEQUENCE_SEEDS)):
+                  done=0
+                  for seed in seeds:
+                      order=bool(done%2)
+                      a=episode(browser,task,seed,order)
+                      if a["skip"]:skipped+=1;continue
+                      b=episode(browser,task,seed,not order)
+                      c,t=(b,a) if order else (a,b)
+                      assert not b["skip"] and c["query"]==t["query"] and c["initial"]==t["initial"],"paired initial image mismatch"
+                      assert c["first"]==t["first"],"first point mismatch"
+                      # Differences after common first action are technical mismatch except expiry.
+                      if c["first_ok"] and t["first_ok"]:assert c["after"]==t["after"],"paired post-navigation image mismatch"
+                      row=dict(task=task,seed=seed,first_ok=[c["first_ok"],t["first_ok"]],raw=[c["raw"],t["raw"]],reward=[c["reward"],t["reward"]],issued=[c["issued"],t["issued"]],timed_out=[c["timed_out"],t["timed_out"]],infer1_ms=[c["infer1_ms"],t["infer1_ms"]],infer2_ms=[c["infer2_ms"],t["infer2_ms"]],action_ms=[c["action_ms"],t["action_ms"]])
+                      print("GGA82B_PAIR "+json.dumps(row,allow_nan=False),flush=True)
+                      rows.append(row);done+=1
+                      if done==4:break
+                  assert done==4,"insufficient fixed-seed task pairs"
+              browser.close()
+          changed=[r for r in rows if r["task"]=="click-menu-2"]
+          unchanged=[r for r in rows if r["task"]=="click-button-sequence"]
+          def wins(rs):
+              return [sum(r["raw"][i]==1 for r in rs) for i in (0,1)]
+          rescues=sum(r["raw"][1]>r["raw"][0] for r in changed)
+          regressions=sum(r["raw"][1]<r["raw"][0] for r in rows)
+          valid=[sum(all(r["first_ok"]) for r in rs) for rs in (changed,unchanged)]
+          timeouts=[sum(r["timed_out"][i] for r in rows) for i in (0,1)]
+          gate=min(valid)>=3 and rescues>=2 and regressions==0 and wins(unchanged)[1]>=wins(unchanged)[0] and timeouts[1]<=timeouts[0]
+          print("GGA82B_RESULT "+json.dumps(dict(n=len(rows),skipped_non_text_or_nested=skipped,menu_success=wins(changed),sequence_success=wins(unchanged),valid_first_pairs=valid,rescues=rescues,regressions=regressions,timeouts=timeouts,advance=gate),allow_nan=False),flush=True)
+          PY
+          python -m py_compile gga82.py
+      - name: Execute two-stage observation comparison offline
+        env:
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+          HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+          CUDA_VISIBLE_DEVICES: ''
+        run: |
+          set -eu
+          export GOCLICK_PATH="$(cat model_path.txt)"
+          python -m http.server 8765 --bind 127.0.0.1 --directory wob >/tmp/gga82-server.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" || true' EXIT
+          for i in $(seq 1 10); do curl -fsS http://127.0.0.1:8765/miniwob/html/miniwob/click-menu-2.html >/dev/null && break; sleep 1; done
+          timeout 360 python -u gga82.py
