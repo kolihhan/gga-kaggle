@@ -1,0 +1,298 @@
+# GGA90 preregistration: same pinned actor, images, greedy decode (128 tokens),
+# new level2 in both Apache-2 authored games. Shared first actual action and exact
+# matched pixels before arms diverge; then only previous action/note history varies.
+# 3 further decisions/arm, no hidden state to actor. Exact game progress, failure,
+# invalid action, repeat coordinate and latency. Advance iff >=1 pair has higher
+# progress, neither regresses or adds failure/invalid action. No score or GPU claim.
+# Stop if initial data differs, generation >120s or runner cap. Draft only: no push trigger.
+name: GGA90 Game2Player action-note history pilot
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: gga-research-single
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Both repositories whole-run guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for repo in name-kaggle gga-kaggle; do
+            for phase in queued in_progress waiting pending requested; do
+              ids=$(gh api --paginate "repos/kolihhan/$repo/actions/runs?status=$phase&per_page=100" --jq '.workflow_runs[].id')
+              for id in $ids; do test "$repo" = gga-kaggle && test "$id" = "$GITHUB_RUN_ID"; done
+              echo "$repo $phase other runs=0"
+            done
+          done
+      - name: Install trusted pinned client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Read-only paced census and quota
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          cat > /tmp/gga87-census.py <<'PY'
+          import csv,io,json,math,re,subprocess,time
+          from datetime import datetime,timezone
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelSessionStatusRequest
+          def cli(*args):
+              r=subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=24)
+              if r.returncode!=0:
+                  # Do not emit CLI output; it could contain credential or private paths.
+                  diagnostic=r.stderr+" "+r.stdout
+                  code=re.search(r"\b(401|403|404|429|500|502|503|504)\b",diagnostic)
+                  print("READ_FAILURE command="+str(args[0])+" http="+(code.group(1) if code else "unknown"),flush=True)
+                  raise RuntimeError("owned CLI query failed; no native write")
+              return r.stdout.strip()
+          terminal={'complete','completed','succeeded','success','error','failed','cancelled','canceled'}
+          allrefs=set()
+          for competition in ('name-that-llm','generalist-gaming-agent'):
+              refs=set(); tokens=set(); page=None
+              for _ in range(12):
+                  rs=api.kernels_list_with_response(mine=True,competition=competition,page_token=page,page_size=50)
+                  assert rs is not None
+                  for e in rs.kernels or []:
+                      d=json.loads(e.to_json())
+                      ref=str(d.get('ref') or getattr(e,'ref','') or '').strip().lower()
+                      ref=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',ref).strip('/')
+                      if not ref: ref=str(d.get('authorSlug') or d.get('userName') or '').lower()+'/'+str(d.get('slug') or d.get('kernelSlug') or '').lower()
+                      assert re.fullmatch(r'kolihhan/[a-z0-9_.-]+',ref) and '..' not in ref
+                      refs.add(ref)
+                  page=rs.next_page_token
+                  if not page: break
+                  assert page not in tokens
+                  tokens.add(page)
+              else: raise RuntimeError('catalog not exhausted')
+              assert refs
+              def state(ref):
+                  request=ApiGetKernelSessionStatusRequest()
+                  request.user_name,request.kernel_slug=ref.split('/')
+                  with api.build_kaggle_client() as client:
+                      return client.kernels.kernels_api_client.get_kernel_session_status(request).status.name.lower()
+              states=[]
+              for ref in sorted(refs):
+                  states.append(state(ref))
+                  time.sleep(2)
+              print('census='+json.dumps({'competition':competition,'checked':len(refs),'terminal':sum(s in terminal for s in states)}),flush=True)
+              assert all(s in terminal for s in states),'inflight or unknown no launch'
+              allrefs|=refs
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False and q.time_reserved is not None
+          assert q.time_reserved.total_seconds()==0,'shared GPU reserved; no launch'
+          raw=cli('quota','--format','json')
+          for pos,ch in enumerate(raw):
+              if ch!='[': continue
+              try: resources=json.JSONDecoder().raw_decode(raw[pos:])[0]
+              except ValueError: continue
+              g=[x for x in resources if isinstance(x,dict) and x.get('resource')=='GPU']
+              if len(g)==1: break
+          else: raise RuntimeError('quota refresh unknown')
+          now=datetime.now(timezone.utc); reset=datetime.fromisoformat(g[0]['refreshAt']); remaining=(q.total_time_allowed-q.time_used).total_seconds()/60
+          day=remaining/max(1,math.ceil((reset-now).total_seconds()/86400))
+          assert reset>now and remaining>=0 and day>=0 and math.isfinite(day),'free quota unknown'
+          print('prelaunch_budget='+json.dumps(dict(remaining_min=remaining,reset=reset.isoformat(),daily_share_min=day,max_wall_min=0,max_gpu_device_min=0,paid_scaling=False,reserved_min=0)),flush=True)
+          raw=cli('competitions','submissions','generalist-gaming-agent','-v','-q')
+          ledger=list(csv.DictReader(io.StringIO(raw[raw.index('ref,'):])))
+          known=[r for r in ledger if r.get('ref')=='59900039']; assert len(known)==1 and str(known[0].get('status','')).endswith('COMPLETE')
+          print('official_59900039=COMPLETE public='+str(known[0].get('publicScore')),flush=True)
+          PY
+          python -u - <<'PY'
+          import runpy
+          try: runpy.run_path('/tmp/gga87-census.py',run_name='__main__')
+          except Exception as exc:
+              status=getattr(getattr(exc,'response',None),'status_code',None)
+              print('FAIL_CLOSED type='+type(exc).__name__+' http='+str(status if isinstance(status,int) else 'unknown'),flush=True)
+              raise SystemExit(2)
+          PY
+          rm -f /tmp/gga87-census.py
+      - name: Install CPU inference dependencies and verify runner resources
+        env:
+          HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+        run: |
+          set -eu
+          python -m venv /tmp/gga89b-env
+          source /tmp/gga89b-env/bin/activate
+          python -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu torch==2.8.0 torchvision==0.23.0
+          python -m pip install --dry-run --only-binary=:all: --report /tmp/gga89b-resolution.json transformers==5.16.1 accelerate==1.12.0 huggingface_hub==1.5.0 tokenizers==0.23.1 safetensors==0.8.0 pillow==11.3.0 playwright==1.51.0 PyYAML==6.0.2
+          python -m pip install --quiet --only-binary=:all: transformers==5.16.1 accelerate==1.12.0 huggingface_hub==1.5.0 tokenizers==0.23.1 safetensors==0.8.0 pillow==11.3.0 playwright==1.51.0 PyYAML==6.0.2
+          python -m pip check
+          python - <<'PY'
+          from importlib.metadata import version
+          from transformers import AutoProcessor, AutoModelForImageTextToText
+          from transformers.models.qwen3_5 import Qwen3_5ForConditionalGeneration
+          from huggingface_hub import HfApi, snapshot_download
+          assert version('safetensors') == '0.8.0' and version('transformers') == '5.16.1'
+          print('RESOLVED_IMPORT_GATE',version('transformers'),version('safetensors'),flush=True)
+          PY
+          echo "/tmp/gga89b-env/bin" >> "$GITHUB_PATH"
+          python -m playwright install --with-deps chromium
+          python - <<'PY'
+          import shutil
+          from pathlib import Path
+          import torch
+          free=shutil.disk_usage('/tmp').free
+          ram=int(next(line.split()[1] for line in Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemAvailable:')))*1024
+          print('free_disk='+str(free),'mem_available='+str(ram),'cuda='+str(torch.cuda.is_available()),flush=True)
+          assert free>12_000_000_000 and ram>12_000_000_000 and not torch.cuda.is_available(),'runner cannot safely load weights'
+          PY
+      - name: Acquire exact public model and two explicitly licensed games
+        env:
+          HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+          HF_HUB_DOWNLOAD_TIMEOUT: '80'
+        run: |
+          set -eu
+          git clone --quiet --filter=blob:none --no-checkout https://github.com/game2player/Game2Player.git /tmp/g2p
+          git -C /tmp/g2p sparse-checkout init --no-cone
+          git -C /tmp/g2p sparse-checkout set /LICENSE /agents/codecs.py /agents/qwen_prompting.py /harnesses/actions.py /benchmark/playerbench/originals/105_memory-match/ /benchmark/playerbench/originals/107_simon-sequence/ /benchmark/playerbench/tasks/105_memory-match.yaml /benchmark/playerbench/tasks/107_simon-sequence.yaml
+          git -C /tmp/g2p checkout --quiet 17a13c4693b65fdff38c9710ad7f1eb91af3cce7
+          test "$(git -C /tmp/g2p rev-parse HEAD)" = 17a13c4693b65fdff38c9710ad7f1eb91af3cce7
+          test "$(git -C /tmp/g2p hash-object agents/codecs.py)" = 436d3668d454226e1294237fa8b76cc6e893e0dd
+          test "$(git -C /tmp/g2p hash-object harnesses/actions.py)" = fff698ddf5e94c7a0a203b2c5ec3fea4d07b1167
+          test "$(git -C /tmp/g2p hash-object agents/qwen_prompting.py)" = 5caf85e61be5ea6f59f08daf2a49b35f29e8168f
+          for game in 105_memory-match 107_simon-sequence; do grep -q 'Apache License' /tmp/g2p/benchmark/playerbench/originals/$game/LICENSE; done
+          timeout --kill-after=10 420 python -u - <<'PY'
+          from huggingface_hub import HfApi,snapshot_download
+          from pathlib import Path
+          import json
+          repo='game2player/Game2Player-4B';rev='84a71e8d0d1afbf0846eba97caa7b4fb1cc6bb52'
+          info=HfApi().model_info(repo,revision=rev,token=False,files_metadata=True)
+          assert info.sha==rev and info.card_data.license=='apache-2.0' and not info.private and not info.gated
+          expected=10350018536
+          assert sum(f.size for f in info.siblings if f.rfilename.endswith('.safetensors'))==expected
+          path=snapshot_download(repo,revision=rev,token=False,allow_patterns=['*.safetensors','*.json','*.jinja','README.md','LICENSE'],max_workers=2)
+          p=Path(path)
+          assert sum(x.stat().st_size for x in p.glob('*.safetensors'))==expected
+          assert json.loads((p/'config.json').read_text())['model_type']=='qwen3_5'
+          assert not list(p.glob('*.py')) and not list(p.glob('*.bin'))
+          Path('/tmp/g2p-model.txt').write_text(path)
+          print('MODEL_READBACK',rev,'weight_bytes',expected,flush=True)
+          PY
+      - name: Two paired multi-action real game tests without credentials
+        env:
+          PYTHONPATH: /tmp/g2p
+          HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+          CUDA_VISIBLE_DEVICES: ''
+        run: |
+          set -eu
+          cat > /tmp/gga89.py <<'PY'
+          import io,json,math,signal,time,hashlib
+          from pathlib import Path
+          import torch,yaml
+          from PIL import Image
+          from playwright.sync_api import sync_playwright
+          from transformers import AutoProcessor,AutoModelForImageTextToText
+          from agents.codecs import parse_qwen_action
+          from agents.qwen_prompting import build_qwen_action_instruction,build_qwen_user_content,canonical_action_to_qwen_args
+          from harnesses.actions import ActionContract
+          torch.set_num_threads(4);torch.set_num_interop_threads(1)
+          root=Path('/tmp/g2p/benchmark/playerbench')
+          path=Path('/tmp/g2p-model.txt').read_text().strip()
+          t=time.monotonic()
+          processor=AutoProcessor.from_pretrained(path,trust_remote_code=False,local_files_only=True)
+          model=AutoModelForImageTextToText.from_pretrained(path,trust_remote_code=False,local_files_only=True,use_safetensors=True,dtype=torch.bfloat16,device_map={'':'cpu'},low_cpu_mem_usage=True).eval()
+          print('MODEL_LOADED sec',round(time.monotonic()-t,2),flush=True)
+          W,H=1280,720
+          def alarm(*args):raise TimeoutError('generation cap')
+          signal.signal(signal.SIGALRM,alarm)
+          def generate(png,prompt,history):
+              im=Image.open(io.BytesIO(png)).convert('RGB')
+              messages=[{'role':'system','content':[{'type':'text','text':prompt}]},{'role':'user','content':build_qwen_user_content(current_image={'type':'image','image':im},history=history)}]
+              x=processor.apply_chat_template(messages,tokenize=True,add_generation_prompt=True,return_dict=True,return_tensors='pt',enable_thinking=False)
+              n=x['input_ids'].shape[-1]
+              start=time.monotonic();signal.alarm(120)
+              try:
+                  with torch.inference_mode(): out=model.generate(**x,do_sample=False,max_new_tokens=128,use_cache=True)
+              finally:signal.alarm(0)
+              ids=out[0,n:]
+              return processor.tokenizer.decode(ids,skip_special_tokens=False),int(ids.numel()),round(time.monotonic()-start,3)
+          def scene(b,game):
+              c=b.new_context(viewport={'width':W,'height':H},device_scale_factor=1,service_workers='block')
+              c.route('**/*',lambda r:r.continue_() if r.request.url.startswith('http://127.0.0.1:8768/') else r.abort())
+              p=c.new_page();p.goto('http://127.0.0.1:8768/originals/'+game+'/index.html?level=2',wait_until='load',timeout=12000)
+              p.wait_for_function('window.gameAPI && window.gameAPI.getState().is_actionable===true',timeout=10000)
+              return c,p
+          def snapshot(p):
+              return p.screenshot(animations='disabled',timeout=10000)
+          def digest(png):return hashlib.sha256(Image.open(io.BytesIO(png)).convert('RGB').tobytes()).hexdigest()
+          def decision(text):
+              if text.count('<tool_call>')!=1 or text.count('</tool_call>')!=1:return None
+              a,_=parse_qwen_action(text,W,H)
+              if len(a)!=1 or a[0].get('action')!='click':return None
+              x,y=a[0].get('x'),a[0].get('y')
+              if not (isinstance(x,(int,float)) and isinstance(y,(int,float)) and math.isfinite(x) and math.isfinite(y) and 0<=x<W and 0<=y<H):return None
+              if a[0].get('button','left')!='left':return None
+              return [round(x),round(y)] if round(x)<W and round(y)<H else None
+          def observe(p):
+              # Evaluator only; do not pass these fields to actor.
+              state=p.evaluate('window.gameAPI.getState()')
+              return dict(progress=float(state['metrics']['task_progress']),terminal=bool(state['terminal']['isTerminal']),failed=str(state['terminal'].get('outcome','')).lower() in ('fail','failed','failure') or bool(state['metrics'].get('failed',False)))
+          def model_turn(p,prompt,history,step):
+              text,tokens,sec=generate(snapshot(p),prompt,history)
+              point=decision(text)
+              record=None
+              if point is not None:
+                  # Only model-emitted structured action and optional note enter history.
+                  try:
+                      payload=json.loads(text.split('<tool_call>',1)[1].split('</tool_call>',1)[0])
+                      args=payload['arguments']
+                      note=args.get('note','')
+                      if not isinstance(note,str):note=''
+                  except (ValueError,KeyError,TypeError,AttributeError):note=''
+                  record=dict(step=step,action=json.dumps(canonical_action_to_qwen_args({'action':'click','x':point[0],'y':point[1]},width=W,height=H)),note=note[:500])
+              return point,record,tokens,sec
+          rows=[]
+          with sync_playwright() as pw:
+              b=pw.chromium.launch(headless=True,args=['--no-sandbox'])
+              for game in ('105_memory-match','107_simon-sequence'):
+                  meta=yaml.safe_load((root/'tasks'/f'{game}.yaml').read_text())
+                  g=meta['game'];r=g['game_roles'][0];task=meta['tasks'][1]
+                  assert task['game_url_suffix']=='?level=2'
+                  prompt='You are an expert game agent. Choose the next action from the screenshot.\n# Game Rules\n'+g['game_rules']+'\n# Role and Controls\n'+r['context']['role_description']+'\n'+r['context']['control_notes']+'\n# Task Instruction\n'+task['task_prompt']+'\n'+build_qwen_action_instruction(width=W,height=H,contract=ActionContract(duration_policy='optional',note=True),allowed_keys=r['controls']['allowed_keys'],allow_clicks=True,allow_typing=False,thinking=False)
+                  c,p=scene(b,game);d,q=scene(b,game)
+                  assert digest(snapshot(p))==digest(snapshot(q)),'paired initial pixels differ'
+                  point,record,tokens,sec=model_turn(p,prompt,[],1)
+                  assert point is not None,'shared real first action invalid; no comparison'
+                  for page in (p,q):page.mouse.click(*point)
+                  assert digest(snapshot(p))==digest(snapshot(q)),'paired post-prefix pixels differ'
+                  initial=observe(p);assert initial==observe(q)
+                  print('SHARED_PREFIX',game,json.dumps(dict(tokens=tokens,seconds=sec,progress=initial['progress'],terminal=initial['terminal'])),flush=True)
+                  assert not initial['terminal'],'shared first action ended task; no comparison'
+                  arms={}
+                  # Alternate which arm runs first, retain independent history after the common prefix.
+                  for use_history,page in ([(False,p),(True,q)] if game.startswith('105') else [(True,q),(False,p)]):
+                      records=[record];times=[];invalid=0;repeats=0;seen={tuple(point)}
+                      for step in range(2,5):
+                          if observe(page)['terminal']:break
+                          pt,rec,nt,dt=model_turn(page,prompt,records[-2:] if use_history else [],step)
+                          times.append(dt)
+                          if pt is None:
+                              invalid+=1
+                              # No fallback/replay in either arm.
+                              continue
+                          repeats+=int(tuple(pt) in seen);seen.add(tuple(pt))
+                          page.mouse.click(*pt);records.append(rec)
+                      arms[str(int(use_history))]=dict(**observe(page),invalid=invalid,repeats=repeats,decisions=len(times),seconds=round(sum(times),3),max_inference=max(times,default=0))
+                  row=dict(game=game,baseline=arms['0'],history=arms['1'])
+                  rows.append(row);print('PAIR',json.dumps(row),flush=True);c.close();d.close()
+              b.close()
+          gate=len(rows)==2 and any(r['history']['progress']>r['baseline']['progress'] for r in rows) and all(r['history']['progress']>=r['baseline']['progress'] and int(r['history']['failed'])<=int(r['baseline']['failed']) and r['history']['invalid']<=r['baseline']['invalid'] for r in rows)
+          print('RESULT',json.dumps({'pairs':len(rows),'gate':gate,'baseline_progress':[r['baseline']['progress'] for r in rows],'history_progress':[r['history']['progress'] for r in rows]}),flush=True)
+          PY
+          python -m py_compile /tmp/gga89.py
+          python -m http.server 8768 --bind 127.0.0.1 --directory /tmp/g2p/benchmark/playerbench >/tmp/g2p-http.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in 1 2 3 4 5; do curl -fsS http://127.0.0.1:8768/originals/105_memory-match/index.html >/dev/null && break; sleep 1; done
+          timeout --kill-after=10 1500 python -u /tmp/gga89.py
