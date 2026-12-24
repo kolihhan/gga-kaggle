@@ -4,10 +4,12 @@
 # 3 further decisions/arm, no hidden state to actor. Exact game progress, failure,
 # invalid action, repeat coordinate and latency. Advance iff >=1 pair has higher
 # progress, neither regresses or adds failure/invalid action. No score or GPU claim.
-# Stop if initial data differs, generation >120s or runner cap. Draft only: no push trigger.
+# Stop if initial data differs, generation >120s or runner cap. Single push activation after shared in-flight cleared.
 name: GGA90 Game2Player action-note history pilot
 on:
-  workflow_dispatch:
+  push:
+    branches: [research/gga-kaggle-access-20261209]
+    paths: ['.github/workflows/exp-gga90-game2player-action-history.yml']
 permissions:
   contents: read
   actions: read
